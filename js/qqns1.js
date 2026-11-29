@@ -14,7 +14,9 @@ return ns.has(key) ? ns.get(key).value : undefined;
 },
 
 add(key, value) {
-if (ns.has(key)) return false;
+if (ns.has(key)) {
+console.error('Namespace: ключ уже существует:', key);
+return false;};
 ns.set(key, { value, subscribers: new Set() });
 return true;
 },
