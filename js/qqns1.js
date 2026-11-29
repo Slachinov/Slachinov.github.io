@@ -22,7 +22,9 @@ return true;
 },
 
 upg(key, value) {
-if (!ns.has(key)) return false;
+if (!ns.has(key)) {
+console.error('Namespace: ключ не существует:', key);
+return false};
 ns.get(key).value = value;
 notify(key, value);
 return true;
