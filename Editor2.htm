@@ -6,13 +6,13 @@
 <style>
 html,
 body{
-  width:100%;
-  height:100%;
- margin:0;
+width:100%;
+height:100%;
+margin:0;
 }
 </style>
 <script src="js/qqv34.js"></script>
-<script src="js/qqns.js"></script>
+<script src="js/qqns1.js"></script>
 <script type="module" src="js/console2.js"></script>
 </head>
 <body>
@@ -29,7 +29,7 @@ import CreateLocalStoragePanel from 'https://slachinov.github.io/Editor/panelLs.
 CreateLocalStoragePanel({edit:m.edit,parent:m.topPanel,all:m.all});
 import GhPanel from 'https://slachinov.github.io/Editor/panelGh.V5.js';
 GhPanel({ edit: m.edit, all: m.all, parent: m.topPanel });
-import  'https://slachinov.github.io/Editor/panelIdb.js';
+import 'https://slachinov.github.io/Editor/panelIdb.js';
 
 qq.ce({parent:butonsEditPanel,tag:'button', it:'Пустые',event:{click:function(){
 let text=m.edit.innerText;
@@ -41,39 +41,39 @@ m.edit.innerText=text;
 
 //=====
 qq.ce({
-    parent: butonsEditPanel,
-    tag: 'button',
-    it: '\uD83D\uDCE5', // 📥 Вставить
-    title: 'Вставить',
-    event: {
-        click: async function () {
-            try {
-                let text = await navigator.clipboard.readText();
-              //  text = text.replace(/&nbsp;/g, ' ');
-                text = text.replace(/\u00A0/g, ' ');
-                m.edit.innerText = text;
-            } catch (err) {
-                qq.er(err);
-            }
-        }
-    }
+parent: butonsEditPanel,
+tag: 'button',
+it: '\uD83D\uDCE5', // 📥 Вставить
+title: 'Вставить',
+event: {
+click: async function () {
+try {
+let text = await navigator.clipboard.readText();
+// text = text.replace(/&nbsp;/g, ' ');
+text = text.replace(/\u00A0/g, ' ');
+m.edit.innerText = text;
+} catch (err) {
+qq.er(err);
+}
+}
+}
 });
 
 
 qq.ce({
-    parent: butonsEditPanel,
-    tag: 'button',
-    it: '\u29C9', // 📋 Копировать
-    title: 'Копировать',
-    event: {
-        click: async function () {
-            try {
-                await navigator.clipboard.writeText(m.edit.innerText);
-            } catch (err) {
-                qq.er(err);
-            }
-        }
-    }
+parent: butonsEditPanel,
+tag: 'button',
+it: '\u29C9', // 📋 Копировать
+title: 'Копировать',
+event: {
+click: async function () {
+try {
+await navigator.clipboard.writeText(m.edit.innerText);
+} catch (err) {
+qq.er(err);
+}
+}
+}
 });
 
 //=====
