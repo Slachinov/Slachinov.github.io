@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>S-Bits v7: T-bits + 6 сценариев</title>
+<style>
+body { font-family: system-ui, sans-serif; margin: 10px; background: #121212; color: #eee; text-align: center; }
+.controls { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-bottom: 8px; }
+button, label.btn, select { padding: 9px 12px; background: #1a73e8; color: #fff; border: none; border-radius: 6px; font-size: 13px; cursor: pointer; }
+select { background: #263238; border: 1px solid #455a64; }
+button.sec { background: #333; }
+button.active { background: #00897b; }
+input[type="file"] { display: none; }
+.counters { display: flex; justify-content: center; gap: 18px; margin: 8px auto; padding: 8px; background: #1e1e1e; border-radius: 8px; max-width: 520px; font-weight: bold; flex-wrap: wrap; }
+.scene-bar { margin: 6px auto; max-width: 640px; padding: 7px 10px; background: #1b222c; border: 1px solid #334155; border-radius: 6px; font-size: 13px; color: #93c5fd; }
+canvas { width: 100%; max-width: 640px; border: 1px solid #444; border-radius: 6px; background: #000; }
+.stats { font-family: monospace; font-size: 12px; color: #8ab4f8; margin-top: 6px; }
+.row { margin: 6px; font-size: 13px; display: flex; justify-content: center; align-items: center; gap: 10px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+
+<h3>S-Bits v7: T-bits и 6 сценариев</h3>
+<div class="controls">
+<label class="btn">📁 Видео <input type="file" id="fileInput" accept="video/*"></label>
+<button onclick="startCamera()">📷 Камера</button>
+<button class="sec" id="pauseBtn" onclick="togglePause()">⏸️ Пауза</button>
+<button class="sec" id="maskBtn" onclick="toggleMask()">👁️ Маска</button>
+<button class="sec active" id="tbitsBtn" onclick="toggleTBits()">🧩 T-bits</button>
+<button class="sec active" id="autoBtn" onclick="toggleAuto()">🤖 Авто-порог</button>
+<select id="sceneSelect" onchange="onSceneSelect(this.value)">
+<option value="auto">Сценарий: Авто</option>
+<option value="1">1. Внутри комнаты</option>
+<option value="2">2. В подъезде</option>
+<option value="3">3. Во дворе</option>
+<option value="4">4. На улице</option>
+<option value="5">5. В магазине / офисе</option>
+<option value="6">6. Вид из окна</option>
+</select>
+<button class="sec" onclick="resetAll()">🔄 Сброс</button>
+</div>
+
+<div class="scene-bar" id="sceneBar">Сценарий: ожидание кадра...</div>
+
+<div class="counters">
+<span style="color:#00e676">🚗 Авто: <span id="carCount">0</span></span>
+<span style="color:#29b6f6">🚶 Люди: <span id="pedCount">0</span></span>
+<span style="color:#fbbf24">📐 Углы потолка: <span id="juncCount">0</span></span>
+</div>
+
+<div class="row">
+<label>Порог: <span id="thVal">28</span>
+<input type="range" id="thresh" min="10" max="75" value="28" oninput="onManualThresh(this.value)">
+</label>
+</div>
+
+<video id="vid" playsinline muted loop style="display:none;"></video>
+<canvas id="out" width="480" height="360"></canvas>
+<div class="stats" id="stats">Загрузите видео или включите камеру</div>
+
+<script>
+const out = document.getElementById("out"), ctx = out.getContext("2d");
+const vid = document.getElementById("vid");
+const GW = 80, GH = 60, off = document.createElement("canvas");
+off.width = GW; off.height = GH;
+const octx = off.getContext("2d", { willReadFrequently: true });
+
+const SCENE_PROFILES = {
+1: { name: "1. Внутри комнаты", allowCars: false, minTravel: 8, minAge: 6, shakeLimit: 0.65, thBias: -2 },
+2: { name: "2. В подъезде", allowCars: false, minTravel: 7, minAge: 5, shakeLimit: 0.55, thBias: +4 },
+3: { name: "3. Во дворе", allowCars: true, minTravel: 18, minAge: 10, shakeLimit: 0.70, thBias: +1 },
+4: { name: "4. На улице", allowCars: true, minTravel: 12, minAge: 8, shakeLimit: 0.75, thBias: 0 },
+5: { name: "5. Магазин / офис", allowCars: false, minTravel: 10, minAge: 7, shakeLimit: 0.65, thBias: +2 },
+6: { name: "6. Вид из окна", allowCars: true, minTravel: 14, minAge: 9, shakeLimit: 0.85, thBias: +3 }
+};
+
+let bg = null, bgR = null, bgG = null, bgB = null;
+let tracks = [], nextId = 1, running = false, paused = false;
+let showMask = false, showTBits = true, autoMode = true, forcedScene = "auto";
+let totalCars = 0, totalPeds = 0, smoothTh = 28;
+let candidateScene = null, candidateStreak = 0, currentScene = { id: 4, sub: null, ...SCENE_PROFILES[4] };
+let prevBorderHits = 0;
+
+function resetAll() {
+bg = bgR = bgG = bgB = null;
+tracks = []; nextId = 1; totalCars = 0; totalPeds = 0;
+candidateScene = null; candidateStreak = 0; prevBorderHits = 0;
+carCount.textContent = 0; pedCount.textContent = 0; juncCount.textContent = 0;
+}
+
+fileInput.onchange = e => {
+if (!e.target.files[0]) return;
+vid.srcObject = null; vid.src = URL.createObjectURL(e.target.files[0]);
+vid.play(); resetAll();
+if (!running) { running = true; requestAnimationFrame(loop); }
+};
+
+async function startCamera() {
+try {
+vid.src = "";
+vid.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+vid.play(); resetAll();
+if (!running) { running = true; requestAnimationFrame(loop); }
+} catch (err) { alert("Ошибка камеры: " + err.message); }
+}
+
+function togglePause() {
+paused = !paused; paused ? vid.pause() : vid.play();
+pauseBtn.textContent = paused ? "▶️ Пуск" : "⏸️ Пауза";
+}
+function toggleMask() { showMask = !showMask; maskBtn.classList.toggle("active", showMask); }
+function toggleTBits() { showTBits = !showTBits; tbitsBtn.classList.toggle("active", showTBits); }
+function toggleAuto() {
+autoMode = !autoMode;
+autoBtn.classList.toggle("active", autoMode);
+}
+function onManualThresh(v) {
+if (autoMode) toggleAuto();
+thVal.textContent = v; smoothTh = +v;
+}
+function onSceneSelect(val) {
+forcedScene = val;
+if (val !== "auto") {
+const id = +val;
+currentScene = { id, sub: id === 6 ? 4 : null, ...SCENE_PROFILES[id] };
+updateSceneBar(currentScene, 100, null);
+}
+}
+
+function extractTBits(gray, w, h) {
+const angleMap = new Float32Array(w * h);
+const magMap = new Float32Array(w * h);
+
+for (let y = 1; y < h - 1; y++) {
+for (let x = 1; x < w - 1; x++) {
+const i = y * w + x;
+const gx =
+-gray[i - w - 1] + gray[i - w + 1] -
+2 * gray[i - 1] + 2 * gray[i + 1] -
+gray[i + w - 1] + gray[i + w + 1];
+const gy =
+-gray[i - w - 1] - 2 * gray[i - w] - gray[i - w + 1] +
+gray[i + w - 1] + 2 * gray[i + w] + gray[i + w + 1];
+const mag = Math.hypot(gx, gy);
+magMap[i] = mag;
+angleMap[i] = Math.atan2(gy, gx);
+}
+}
+
+const tokens = [];
+const step = 4;
+for (let y = 3; y < h - 3; y += step) {
+for (let x = 3; x < w - 3; x += step) {
+const bins = new Float32Array(8);
+let energy = 0;
+for (let dy = -2; dy <= 2; dy++) {
+for (let dx = -2; dx <= 2; dx++) {
+const idx = (y + dy) * w + (x + dx);
+const m = magMap[idx];
+if (m < 25) continue;
+energy += m;
+const deg = ((angleMap[idx] * 180) / Math.PI + 360) % 180;
+const bin = Math.min(7, Math.floor(deg / 22.5));
+bins[bin] += m;
+}
+}
+if (energy < 180) continue;
+
+const ranked = [...bins.entries()].sort((a, b) => b[1] - a[1]);
+const [b1, e1] = ranked[0];
+const [b2, e2] = ranked[1];
+const spread = ranked.filter(([, v]) => v > e1 * 0.35).length;
+const diff = Math.abs(b1 - b2);
+const sep = Math.min(diff, 8 - diff);
+
+if (spread >= 5 && e1 / (energy + 1e-5) < 0.42) {
+tokens.push({ type: "arc", x, y, angle: b1 * 22.5, strength: energy });
+} else if (e2 > e1 * 0.45 && sep >= 2) {
+tokens.push({ type: "cross", x, y, angle: b1 * 22.5, strength: e1 + e2 });
+} else if (e1 > e2 * 1.8) {
+tokens.push({ type: "line", x, y, angle: b1 * 22.5, strength: e1 });
+} else {
+tokens.push({ type: "corner", x, y, angle: b1 * 22.5, strength: energy });
+}
+}
+}
+return tokens;
+}
+
+function detectCeilingWalls(tokens, gw, gh) {
+const upperLimit = gh * 0.65;
+const cx = gw * 0.5, cy = gh * 0.35;
+let ceilingLines = 0, diagLeft = 0, diagRight = 0;
+const junctions = [];
+
+for (const t of tokens) {
+if (t.y > upperLimit) continue;
+const a = ((t.angle % 180) + 180) % 180;
+if (t.type === "line" && (a < 15 || a > 165)) ceilingLines++;
+if (t.type === "line" && a >= 20 && a <= 70) diagRight++;
+if (t.type === "line" && a >= 110 && a <= 160) diagLeft++;
+
+const dist = Math.hypot(t.x - cx, t.y - cy);
+if ((t.type === "corner" || t.type === "cross") && dist > gw * 0.12) {
+junctions.push({ x: t.x, y: t.y, type: t.type, strength: t.strength });
+}
+}
+
+const symmetry = Math.min(diagLeft, diagRight) / Math.max(1, Math.max(diagLeft, diagRight));
+const ceilingY = junctions.length
+? junctions.reduce((s, j) => s + j.y, 0) / junctions.length
+: gh * 0.25;
+const score = ceilingLines * 1.2 + (diagLeft + diagRight) * 0.8 + junctions.length * 2.5;
+
+return {
+hasCeilingWalls: score >= 14 && (diagLeft + diagRight >= 3 || junctions.length >= 2),
+ceilingY, junctions, symmetry, score
+};
+}
+
+function classifyScene(tokens, ceiling, tracks, gw, gh) {
+let lines = 0, crosses = 0, corners = 0, arcs = 0, borderHits = 0;
+for (const t of tokens) {
+if (t.type === "line") lines++;
+else if (t.type === "cross") crosses++;
+else if (t.type === "corner") corners++;
+else if (t.type === "arc") arcs++;
+const onBorder = t.x < gw * 0.1 || t.x > gw * 0.9 || t.y < gh * 0.1 || t.y > gh * 0.9;
+if (onBorder && (t.type === "line" || t.type === "cross")) borderHits++;
+}
+
+const total = Math.max(1, tokens.length);
+const lineRatio = lines / total;
+const crossRatio = (crosses + corners) / total;
+const arcRatio = arcs / total;
+const hasCarsMotion = tracks.some(tr => tr.age >= 5 && Math.hypot(tr.vx, tr.vy) > 0.6 && tr.w > tr.h);
+
+const borderStable = Math.min(borderHits, prevBorderHits) / Math.max(1, Math.max(borderHits, prevBorderHits));
+prevBorderHits = borderHits;
+
+let id = 4, sub = null;
+if (borderHits >= 10 && borderStable > 0.65) {
+id = 6;
+sub = hasCarsMotion || lineRatio > 0.45 ? 4 : 3;
+} else if (ceiling.hasCeilingWalls && crossRatio > 0.36 && !hasCarsMotion) {
+id = 5;
+} else if (ceiling.hasCeilingWalls && ceiling.symmetry > 0.55 && !hasCarsMotion) {
+id = 2;
+} else if (ceiling.hasCeilingWalls && !hasCarsMotion) {
+id = 1;
+} else if (arcRatio >= 0.22 && !hasCarsMotion) {
+id = 3;
+} else {
+id = 4;
+}
+
+const prof = SCENE_PROFILES[id];
+return { id, sub, ...prof, allowCars: id === 6 ? sub === 4 : prof.allowCars };
+}
+
+function updateSceneBar(sc, confidence, ceiling) {
+const subText = sc.id === 6 ? ` (под-сценарий: ${sc.sub === 4 ? "Улица" : "Двор"})` : "";
+const ceilText = ceiling ? ` | стык: ${ceiling.hasCeilingWalls ? "ДА" : "нет"} (sym ${ceiling.symmetry.toFixed(2)})` : "";
+sceneBar.textContent = `${sc.name}${subText} | авто: ${sc.allowCars ? "ВКЛ" : "ВЫКЛ"} | стабильность: ${confidence}%${ceilText}`;
+}
+
+function processFrame() {
+const t0 = performance.now();
+octx.drawImage(vid, 0, 0, GW, GH);
+const img = octx.getImageData(0, 0, GW, GH).data;
+const n = GW * GH;
+const gray = new Float32Array(n);
+const rArr = new Float32Array(n), gArr = new Float32Array(n), bArr = new Float32Array(n);
+
+let sum = 0;
+for (let i = 0; i < n; i++) {
+const r = img[i*4], g = img[i*4+1], b = img[i*4+2];
+const v = 0.3 * r + 0.59 * g + 0.11 * b;
+gray[i] = v; rArr[i] = r; gArr[i] = g; bArr[i] = b;
+sum += v;
+}
+const mean = sum / n;
+for (let i = 0; i < n; i++) gray[i] -= mean;
+
+if (!bg) {
+bg = new Float32Array(gray);
+bgR = new Float32Array(rArr); bgG = new Float32Array(gArr); bgB = new Float32Array(bArr);
+return;
+}
+
+const tokens = extractTBits(gray, GW, GH);
+const ceiling = detectCeilingWalls(tokens, GW, GH);
+juncCount.textContent = ceiling.junctions.length;
+
+if (forcedScene === "auto") {
+const detected = classifyScene(tokens, ceiling, tracks, GW, GH);
+const key = `${detected.id}-${detected.sub ?? 0}`;
+if (key === candidateScene) candidateStreak++;
+else { candidateScene = key; candidateStreak = 1; }
+if (candidateStreak >= 12) {
+currentScene = detected;
+candidateStreak = 12;
+}
+updateSceneBar(currentScene, Math.min(100, Math.round((candidateStreak / 12) * 100)), ceiling);
+} else {
+updateSceneBar(currentScene, 100, ceiling);
+}
+
+if (autoMode) {
+let diffSum = 0;
+for (let i = 0; i < n; i += 4) diffSum += Math.abs(gray[i] - bg[i]);
+const avgNoise = diffSum / (n / 4);
+const targetTh = Math.min(60, Math.max(14, avgNoise * 3.2 + 12 + currentScene.thBias));
+smoothTh = smoothTh * 0.9 + targetTh * 0.1;
+thresh.value = Math.round(smoothTh);
+thVal.textContent = Math.round(smoothTh);
+}
+
+const th = +thresh.value;
+const mask = new Uint8Array(n);
+let active = 0;
+
+for (let i = 0; i < n; i++) {
+const dGray = Math.abs(gray[i] - bg[i]);
+const dColor = (Math.abs(rArr[i] - bgR[i]) + Math.abs(gArr[i] - bgG[i]) + Math.abs(bArr[i] - bgB[i])) / 3;
+if (dGray * 0.7 + dColor * 0.3 > th) {
+mask[i] = 1; active++;
+bg[i] = 0.992 * bg[i] + 0.008 * gray[i];
+bgR[i] = 0.992 * bgR[i] + 0.008 * rArr[i];
+bgG[i] = 0.992 * bgG[i] + 0.008 * gArr[i];
+bgB[i] = 0.992 * bgB[i] + 0.008 * bArr[i];
+} else {
+bg[i] = 0.92 * bg[i] + 0.08 * gray[i];
+bgR[i] = 0.92 * bgR[i] + 0.08 * rArr[i];
+bgG[i] = 0.92 * bgG[i] + 0.08 * gArr[i];
+bgB[i] = 0.92 * bgB[i] + 0.08 * bArr[i];
+}
+}
+
+const vis = new Uint8Array(n), blobs = [];
+for (let y = 0; y < GH; y++) {
+for (let x = 0; x < GW; x++) {
+const idx = y * GW + x;
+if (mask[idx] && !vis[idx]) {
+const q = [idx]; vis[idx] = 1;
+let minX = x, maxX = x, minY = y, maxY = y, area = 0;
+while (q.length) {
+const c = q.pop(), cx = c % GW, cy = (c / GW) | 0;
+area++;
+if (cx < minX) minX = cx; if (cx > maxX) maxX = cx;
+if (cy < minY) minY = cy; if (cy > maxY) maxY = cy;
+for (let dy = -1; dy <= 1; dy++) {
+for (let dx = -1; dx <= 1; dx++) {
+const nx = cx + dx, ny = cy + dy, ni = ny * GW + nx;
+if (nx >= 0 && nx < GW && ny >= 0 && ny < GH && mask[ni] && !vis[ni]) {
+vis[ni] = 1; q.push(ni);
+}
+}
+}
+}
+const w = maxX - minX + 1, h = maxY - minY + 1;
+if (area >= 4 && (w >= 2 || h >= 2)) {
+blobs.push({ minX, maxX, minY, maxY, w, h, area, cx: (minX + maxX) / 2, cy: (minY + maxY) / 2 });
+}
+}
+}
+}
+
+if (active > n * currentScene.shakeLimit || blobs.length > 12) {
+for (let i = 0; i < n; i++) {
+bg[i] = 0.55 * bg[i] + 0.45 * gray[i];
+bgR[i] = 0.55 * bgR[i] + 0.45 * rArr[i];
+bgG[i] = 0.55 * bgG[i] + 0.45 * gArr[i];
+bgB[i] = 0.55 * bgB[i] + 0.45 * bArr[i];
+}
+ctx.drawImage(vid, 0, 0, out.width, out.height);
+stats.textContent = "Стабилизация камеры (авто-адаптация фона)...";
+return;
+}
+
+const nextTracks = [], used = new Set();
+for (const b of blobs) {
+let best = null, bestD = Math.max(10, Math.max(b.w, b.h) * 0.55);
+for (const tr of tracks) {
+if (used.has(tr.id)) continue;
+const d = Math.hypot((tr.cx + tr.vx) - b.cx, (tr.cy + tr.vy) - b.cy);
+if (d < bestD) { bestD = d; best = tr; }
+}
+const ratio = b.w / b.h;
+if (best) {
+used.add(best.id);
+best.vx = 0.72 * best.vx + 0.28 * (b.cx - best.cx);
+best.vy = 0.72 * best.vy + 0.28 * (b.cy - best.cy);
+Object.assign(best, { cx: b.cx, cy: b.cy, minX: b.minX, minY: b.minY, w: b.w, h: b.h, lost: 0 });
+best.age++;
+const sp = Math.hypot(best.vx, best.vy);
+const travel = Math.hypot(best.cx - best.startX, best.cy - best.startY);
+
+if (currentScene.allowCars && ((ratio >= 1.1 && b.area >= 9) || (b.area >= 10 && sp > 0.45))) best.carScore += 2;
+else if (b.h >= b.w && sp <= 0.5) best.pedScore += 2;
+
+if (currentScene.allowCars && best.carScore >= 3) { best.label = "Авто"; best.color = "#00e676"; }
+else { best.label = "Человек"; best.color = "#29b6f6"; }
+
+if (!best.counted && best.age >= currentScene.minAge && travel >= currentScene.minTravel) {
+if (best.label === "Авто" && currentScene.allowCars) { carCount.textContent = ++totalCars; best.counted = true; }
+else if (best.label === "Человек") { pedCount.textContent = ++totalPeds; best.counted = true; }
+}
+nextTracks.push(best);
+} else {
+let label = currentScene.allowCars && ratio >= 1.15 && b.area >= 10 ? "Авто" : "Человек";
+let color = label === "Авто" ? "#00e676" : "#29b6f6";
+nextTracks.push({
+id: nextId++, startX: b.cx, startY: b.cy, cx: b.cx, cy: b.cy, vx: 0, vy: 0,
+minX: b.minX, minY: b.minY, w: b.w, h: b.h, label, color,
+carScore: label === "Авто" ? 3 : 0, pedScore: label === "Человек" ? 2 : 0,
+age: 1, lost: 0, counted: false
+});
+}
+}
+
+for (const tr of tracks) {
+if (!used.has(tr.id) && tr.lost < 3 && tr.age >= 3) {
+tr.lost++; tr.cx += tr.vx; tr.cy += tr.vy; tr.minX += tr.vx; tr.minY += tr.vy;
+nextTracks.push(tr);
+}
+}
+tracks = nextTracks;
+
+const sx = out.width / GW, sy = out.height / GH;
+if (showMask) {
+ctx.fillStyle = "#000"; ctx.fillRect(0, 0, out.width, out.height); ctx.fillStyle = "#fff";
+for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) if (mask[y * GW + x]) ctx.fillRect(x * sx, y * sy, sx, sy);
+} else {
+ctx.drawImage(vid, 0, 0, out.width, out.height);
+}
+
+if (showTBits) {
+const palette = { line: "#94a3b8", cross: "#f472b6", corner: "#facc15", arc: "#38bdf8" };
+for (const t of tokens) {
+ctx.strokeStyle = palette[t.type] || "#fff";
+ctx.lineWidth = 1.2;
+const px = t.x * sx, py = t.y * sy;
+if (t.type === "line") {
+const rad = (t.angle * Math.PI) / 180;
+ctx.beginPath();
+ctx.moveTo(px - Math.cos(rad) * 6, py - Math.sin(rad) * 6);
+ctx.lineTo(px + Math.cos(rad) * 6, py + Math.sin(rad) * 6);
+ctx.stroke();
+} else if (t.type === "cross") {
+ctx.beginPath();
+ctx.moveTo(px - 5, py); ctx.lineTo(px + 5, py);
+ctx.moveTo(px, py - 5); ctx.lineTo(px, py + 5);
+ctx.stroke();
+} else if (t.type === "corner") {
+ctx.strokeRect(px - 3, py - 3, 6, 6);
+} else {
+ctx.beginPath(); ctx.arc(px, py, 4.5, 0, Math.PI * 1.4); ctx.stroke();
+}
+}
+
+if (ceiling.hasCeilingWalls) {
+ctx.save();
+ctx.setLineDash([6, 4]);
+ctx.strokeStyle = "#fbbf24";
+ctx.lineWidth = 1.5;
+ctx.beginPath();
+ctx.moveTo(0, ceiling.ceilingY * sy);
+ctx.lineTo(out.width, ceiling.ceilingY * sy);
+ctx.stroke();
+ctx.setLineDash([]);
+for (const j of ceiling.junctions) {
+ctx.fillStyle = "#fbbf24";
+ctx.beginPath();
+ctx.arc(j.x * sx, j.y * sy, 4, 0, Math.PI * 2);
+ctx.fill();
+}
+ctx.restore();
+}
+}
+
+for (const tr of tracks) {
+if (tr.age < 3) continue;
+const sp = Math.hypot(tr.vx, tr.vy), rx = tr.minX * sx, ry = tr.minY * sy;
+ctx.strokeStyle = tr.color; ctx.lineWidth = 2.5;
+ctx.strokeRect(rx, ry, tr.w * sx, tr.h * sy);
+ctx.fillStyle = tr.color; ctx.font = "bold 13px system-ui";
+ctx.fillText(`#${tr.id} ${tr.label}${tr.counted ? " ✓" : ""}`, rx, Math.max(15, ry - 4));
+if (sp > 0.15) {
+ctx.beginPath(); ctx.moveTo(tr.cx * sx, tr.cy * sy);
+ctx.lineTo((tr.cx + tr.vx * 6) * sx, (tr.cy + tr.vy * 6) * sy); ctx.stroke();
+}
+}
+
+stats.textContent = `Токенов: ${tokens.length} | Треков: ${tracks.filter(t => t.age >= 3).length} | Порог: ${th} | ${(performance.now() - t0).toFixed(1)} мс`;
+}
+
+function loop() {
+if (!paused && !vid.paused && !vid.ended) processFrame();
+requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
