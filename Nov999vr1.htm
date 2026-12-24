@@ -1,26 +1,230 @@
 <!DOCTYPE html>
-<html>
+<html lang="ru">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Эластичный детектор T-bits на JS</title>
 <style>
-* { margin: 0; padding: 0; box-sizing: border-box; }
-html, body { height: 100%; }
-body {
-display: grid;
-grid-template-rows: 20px 1fr 30px 5px;
-grid-template-columns: 100px 1fr;
-background: red;
-}
+body { font-family: system-ui, sans-serif; max-width: 680px; margin: 15px auto; padding: 0 12px; background: #f8f9fa; color: #222; }
+.wrap { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; }
+canvas { background: #fff; border: 2px solid #333; cursor: crosshair; touch-action: none; border-radius: 4px; }
+.panel { flex: 1; min-width: 250px; background: #fff; padding: 14px; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.08); }
+button { padding: 8px 10px; margin: 4px 4px 4px 0; cursor: pointer; border: 1px solid #ccc; border-radius: 4px; background: #eee; font-size: 14px; }
+.primary { background: #1a73e8; color: #fff; border-color: #1a73e8; }
+.warn { background: #fbbc04; color: #222; border-color: #f29900; }
+.result { font-size: 22px; font-weight: bold; color: #1a73e8; margin: 8px 0; }
+.tokens { font-family: monospace; background: #f1f3f4; padding: 8px; border-radius: 4px; font-size: 13px; word-break: break-word; }
+input { padding: 7px; width: 70px; font-size: 14px; border: 1px solid #ccc; border-radius: 4px; }
 </style>
 </head>
 <body>
-<div style="grid-column:1/-1;grid-row:1;background:red">22552</div>
-<div style="grid-column:1;grid-row:2/4;background:lightblue"></div>
-<div style="grid-column:2;grid-row:2;background:lightgreen"></div>
-<div style="grid-column:2;grid-row:3;background:orange"></div>
-<div style="grid-column:1/-1;grid-row:4;background:blue"></div><span style="position:absolute;bottom:0px;background:yellow">1111</span><script>alert(document.body.children.length);
-alert(Array.from(document.body.children).map(c=>c.tagName).join(' / '));
+
+<h3>Эластичный детектор (с допусками и шумом)</h3>
+<div class="wrap">
+<div>
+<canvas id="cv" width="300" height="300"></canvas><br>
+<button onclick="clearGrid()">Очистить</button>
+<button onclick="setMode(1)" id="btnDraw" class="primary">Рисовать</button>
+<button onclick="setMode(0)" id="btnErase">Стирать</button>
+<button onclick="addNoise()" class="warn">Добавить шум</button>
+</div>
+
+<div class="panel">
+<div>Распознано:</div>
+<div class="result" id="label">Пусто</div>
+
+<div>Найдено линий:</div>
+<div class="tokens" id="stats">Горизонталей: 0, Вертикалей: 0</div>
+
+<div style="margin-top:10px;">Структурный паспорт (T-bits):</div>
+<div class="tokens" id="signature">[]</div>
+
+<hr style="margin:12px 0; border:none; border-top:1px solid #eee;">
+<div><b>Обучить с 1 примера:</b></div>
+<input type="text" id="newChar" placeholder="Буква" maxlength="5">
+<button class="primary" onclick="teach()">Запомнить</button>
+</div>
+</div>
+
+<script>
+const N = 12;
+const SIZE = 300;
+const CELL = SIZE / N;
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+
+let grid = Array.from({ length: N }, () => Array(N).fill(0));
+let drawing = false;
+let paintVal = 1;
+
+const memory = {
+"УГОЛ_ЛВ": "Буква Г",
+"СТЫК_Т_ВЕРХ": "Буква Т",
+"УГОЛ_ЛВ+УГОЛ_ПВ": "Буква П",
+"УГОЛ_ЛВ+УГОЛ_ЛН": "Буква С",
+"УГОЛ_ЛВ+УГОЛ_ЛН+УГОЛ_ПВ+УГОЛ_ПН": "Прямоугольник / О",
+"ПЕРЕКРЕСТИЕ": "Плюс (+)"
+};
+
+function setMode(v) {
+paintVal = v;
+document.getElementById("btnDraw").className = v === 1 ? "primary" : "";
+document.getElementById("btnErase").className = v === 0 ? "primary" : "";
+}
+
+function clearGrid() {
+grid = Array.from({ length: N }, () => Array(N).fill(0));
+update();
+}
+
+// Имитация помех: ставим 3 случайные точки и стираем 1 случайную
+function addNoise() {
+for (let i = 0; i < 3; i++) {
+grid[Math.floor(Math.random() * N)][Math.floor(Math.random() * N)] = 1;
+}
+grid[Math.floor(Math.random() * N)][Math.floor(Math.random() * N)] = 0;
+update();
+}
+
+// --- 1. ЭЛАСТИЧНЫЙ ЭКСТРАКТОР ЛИНИЙ (СКЛЕЙКА РАЗРЫВОВ В 1 ПИКСЕЛЬ) ---
+function analyze(g) {
+const lines = [];
+
+// Горизонтальные линии (терпят пропуск в 1 клетку)
+for (let y = 0; y < N; y++) {
+let s = -1, lastOne = -1;
+for (let x = 0; x <= N; x++) {
+const filled = x < N && g[y][x] === 1;
+if (filled) {
+if (s === -1) s = x;
+lastOne = x;
+} else if (s !== -1) {
+// Если следующая клетка заполнена — перепрыгиваем разрыв!
+if (x + 1 < N && g[y][x + 1] === 1) continue;
+if (lastOne - s >= 2) lines.push({ type: "H", x1: s, y1: y, x2: lastOne, y2: y });
+s = -1;
+}
+}
+}
+
+// Вертикальные линии (терпят пропуск в 1 клетку)
+for (let x = 0; x < N; x++) {
+let s = -1, lastOne = -1;
+for (let y = 0; y <= N; y++) {
+const filled = y < N && g[y][x] === 1;
+if (filled) {
+if (s === -1) s = y;
+lastOne = y;
+} else if (s !== -1) {
+if (y + 1 < N && g[y + 1][x] === 1) continue;
+if (lastOne - s >= 2) lines.push({ type: "V", x1: x, y1: s, x2: x, y2: lastOne });
+s = -1;
+}
+}
+}
+
+// Склеиваем дублирующиеся параллельные линии (если палец нарисовал линию толщиной в 2 клетки)
+const cleanLines = [];
+for (const l of lines) {
+const dup = cleanLines.find(c =>
+c.type === l.type &&
+Math.abs((l.type === "H" ? l.y1 - c.y1 : l.x1 - c.x1)) <= 1 &&
+Math.abs((l.type === "H" ? l.x1 - c.x1 : l.y1 - c.y1)) <= 2
+);
+if (!dup) cleanLines.push(l);
+}
+
+// --- 2. НЕЧЁТКИЙ ПОИСК СТЫКОВ (ДОПУСК ±1 КЛЕТКА) ---
+const tokens = [];
+const tol = 1; // Допуск погрешности в 1 пиксель
+const hLines = cleanLines.filter(l => l.type === "H");
+const vLines = cleanLines.filter(l => l.type === "V");
+
+for (const h of hLines) {
+for (const v of vLines) {
+if (v.x1 >= h.x1 - tol && v.x1 <= h.x2 + tol &&
+h.y1 >= v.y1 - tol && h.y1 <= v.y2 + tol) {
+const atLeft = Math.abs(v.x1 - h.x1) <= tol;
+const atRight = Math.abs(v.x1 - h.x2) <= tol;
+const atTop = Math.abs(h.y1 - v.y1) <= tol;
+const atBottom = Math.abs(h.y1 - v.y2) <= tol;
+
+if (atTop && atLeft) tokens.push("УГОЛ_ЛВ");
+else if (atTop && atRight) tokens.push("УГОЛ_ПВ");
+else if (atBottom && atLeft) tokens.push("УГОЛ_ЛН");
+else if (atBottom && atRight) tokens.push("УГОЛ_ПН");
+else if (atTop) tokens.push("СТЫК_Т_ВЕРХ");
+else if (atBottom) tokens.push("СТЫК_Т_НИЗ");
+else tokens.push("ПЕРЕКРЕСТИЕ");
+}
+}
+}
+
+tokens.sort();
+return { lines: cleanLines, tokens };
+}
+
+function update() {
+ctx.clearRect(0, 0, SIZE, SIZE);
+for (let y = 0; y < N; y++) {
+for (let x = 0; x < N; x++) {
+if (grid[y][x]) {
+ctx.fillStyle = "#333";
+ctx.fillRect(x * CELL, y * CELL, CELL, CELL);
+}
+ctx.strokeStyle = "#e0e0e0";
+ctx.lineWidth = 1;
+ctx.strokeRect(x * CELL, y * CELL, CELL, CELL);
+}
+}
+
+const { lines, tokens } = analyze(grid);
+lines.forEach(l => {
+ctx.strokeStyle = l.type === "H" ? "#e53935" : "#1e88e5";
+ctx.lineWidth = 4;
+ctx.beginPath();
+ctx.moveTo((l.x1 + 0.5) * CELL, (l.y1 + 0.5) * CELL);
+ctx.lineTo((l.x2 + 0.5) * CELL, (l.y2 + 0.5) * CELL);
+ctx.stroke();
+});
+
+const sig = tokens.join("+");
+document.getElementById("stats").textContent =
+`Горизонталей: ${lines.filter(l => l.type === "H").length}, Вертикалей: ${lines.filter(l => l.type === "V").length}`;
+document.getElementById("signature").textContent = tokens.length ? JSON.stringify(tokens) : "[]";
+document.getElementById("label").textContent = !lines.length ? "Пусто" : (memory[sig] || "Неизвестная структура");
+}
+
+function teach() {
+const name = document.getElementById("newChar").value.trim();
+const { tokens } = analyze(grid);
+if (!name || !tokens.length) return alert("Нарисуйте фигуру и введите букву!");
+memory[tokens.join("+")] = "Буква " + name;
+document.getElementById("newChar").value = "";
+update();
+}
+
+function handlePointer(e) {
+if (!drawing) return;
+const rect = cv.getBoundingClientRect();
+const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+const x = Math.floor((clientX - rect.left) / CELL);
+const y = Math.floor((clientY - rect.top) / CELL);
+if (x >= 0 && x < N && y >= 0 && y < N && grid[y][x] !== paintVal) {
+grid[y][x] = paintVal;
+update();
+}
+}
+
+cv.addEventListener("mousedown", e => { drawing = true; handlePointer(e); });
+cv.addEventListener("mousemove", handlePointer);
+window.addEventListener("mouseup", () => drawing = false);
+cv.addEventListener("touchstart", e => { drawing = true; handlePointer(e); });
+cv.addEventListener("touchmove", handlePointer);
+window.addEventListener("touchend", () => drawing = false);
+
+update();
 </script>
 </body>
 </html>
