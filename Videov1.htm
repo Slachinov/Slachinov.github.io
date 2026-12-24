@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>S-Bits v3: Сборка крупных объектов</title>
+<style>
+body { font-family: system-ui, sans-serif; margin: 10px; background: #121212; color: #eee; text-align: center; }
+.controls { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-bottom: 8px; }
+button, label.btn {
+padding: 9px 12px; background: #1a73e8; color: #fff; border: none; border-radius: 6px;
+font-size: 13px; cursor: pointer; display: inline-block;
+}
+button.sec { background: #333; }
+button.active { background: #00897b; }
+input[type="file"] { display: none; }
+canvas { width: 100%; max-width: 640px; border: 1px solid #444; border-radius: 6px; background: #000; }
+.stats { font-family: monospace; font-size: 13px; color: #8ab4f8; margin-top: 6px; }
+.slider-box { margin: 6px auto; max-width: 400px; font-size: 13px; color: #bbb; }
+</style>
+</head>
+<body>
+
+<h3>S-Bits v3: Сборка крупных объектов</h3>
+<div class="controls">
+<label class="btn">📁 Видео <input type="file" id="fileInput" accept="video/*"></label>
+<button onclick="startCamera()">📷 Камера</button>
+<button class="sec" id="pauseBtn" onclick="togglePause()">⏸️ Пауза</button>
+<button class="sec" id="maskBtn" onclick="toggleMask()">👁️ Маска</button>
+<button class="sec" onclick="resetBg()">🔄 Фон</button>
+</div>
+
+<div class="slider-box">
+Порог: <span id="thVal">30</span>
+<input type="range" id="thresh" min="10" max="75" value="30" oninput="document.getElementById('thVal').textContent=this.value">
+</div>
+
+<video id="vid" playsinline muted loop style="display:none;"></video>
+<canvas id="out" width="480" height="360"></canvas>
+<div class="stats" id="stats">Загрузите видео или включите камеру</div>
+
+<script>
+const vid = document.getElementById("vid");
+const out = document.getElementById("out");
+const ctx = out.getContext("2d");
+
+const GW = 80, GH = 60;
+const off = document.createElement("canvas");
+off.width = GW; off.height = GH;
+const octx = off.getContext("2d", { willReadFrequently: true });
+
+let bg = null, tracks = [], nextId = 1, running = false, paused = false, showMask = false;
+
+document.getElementById("fileInput").addEventListener("change", e => {
+const file = e.target.files[0];
+if (!file) return;
+vid.srcObject = null;
+vid.src = URL.createObjectURL(file);
+vid.play();
+resetBg();
+if (!running) { running = true; requestAnimationFrame(loop); }
+});
+
+async function startCamera() {
+try {
+const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+vid.src = "";
+vid.srcObject = stream;
+vid.play();
+resetBg();
+if (!running) { running = true; requestAnimationFrame(loop); }
+} catch (err) {
+alert("Ошибка доступа к камере: " + err.message);
+}
+}
+
+function resetBg() { bg = null; tracks = []; nextId = 1; }
+
+function togglePause() {
+paused = !paused;
+if (paused) vid.pause(); else vid.play();
+document.getElementById("pauseBtn").textContent = paused ? "▶️ Пуск" : "⏸️ Пауза";
+}
+
+function toggleMask() {
+showMask = !showMask;
+document.getElementById("maskBtn").classList.toggle("active", showMask);
+}
+
+function processFrame() {
+const t0 = performance.now();
+octx.drawImage(vid, 0, 0, GW, GH);
+const img = octx.getImageData(0, 0, GW, GH).data;
+
+const gray = new Float32Array(GW * GH);
+for (let i = 0; i < GW * GH; i++) {
+const p = i * 4;
+gray[i] = 0.3 * img[p] + 0.59 * img[p + 1] + 0.11 * img[p + 2];
+}
+
+if (!bg) { bg = new Float32Array(gray); return; }
+
+const thresh = Number(document.getElementById("thresh").value);
+const mask = new Uint8Array(GW * GH);
+
+// 1. Вычитание фона + заморозка фона внутри активных рамок
+for (let y = 0; y < GH; y++) {
+for (let x = 0; x < GW; x++) {
+const i = y * GW + x;
+if (Math.abs(gray[i] - bg[i]) > thresh) {
+mask[i] = 1;
+} else {
+const inside = tracks.some(tr =>
+x >= tr.minX - 1 && x <= tr.minX + tr.w + 1 &&
+y >= tr.minY - 1 && y <= tr.minY + tr.h + 1
+);
+if (!inside) bg[i] = 0.93 * bg[i] + 0.07 * gray[i];
+}
+}
+}
+
+// 2. Сборка силуэтов с широким мостиком (радиус +-2 клетки)
+const visited = new Uint8Array(GW * GH);
+let blobs = [];
+
+for (let y = 0; y < GH; y++) {
+for (let x = 0; x < GW; x++) {
+const idx = y * GW + x;
+if (mask[idx] && !visited[idx]) {
+const q = [idx];
+visited[idx] = 1;
+let minX = x, maxX = x, minY = y, maxY = y, area = 0;
+
+while (q.length) {
+const cur = q.pop();
+const cx = cur % GW, cy = (cur / GW) | 0;
+area++;
+if (cx < minX) minX = cx; if (cx > maxX) maxX = cx;
+if (cy < minY) minY = cy; if (cy > maxY) maxY = cy;
+
+for (let dy = -2; dy <= 2; dy++) {
+for (let dx = -2; dx <= 2; dx++) {
+const nx = cx + dx, ny = cy + dy;
+if (nx >= 0 && nx < GW && ny >= 0 && ny < GH) {
+const nidx = ny * GW + nx;
+if (mask[nidx] && !visited[nidx]) {
+visited[nidx] = 1;
+q.push(nidx);
+}
+}
+}
+}
+}
+const w = maxX - minX + 1, h = maxY - minY + 1;
+if (area >= 4 && (w >= 2 || h >= 2)) {
+blobs.push({ minX, maxX, minY, maxY, w, h, area });
+}
+}
+}
+}
+
+// 3. Слияние пересекающихся или соседних рамок (руки + туловище / колёса + кузов)
+let merged = true;
+while (merged) {
+merged = false;
+for (let i = 0; i < blobs.length; i++) {
+for (let j = i + 1; j < blobs.length; j++) {
+const a = blobs[i], b = blobs[j];
+if (a.minX <= b.maxX + 1 && a.maxX + 1 >= b.minX &&
+a.minY <= b.maxY + 1 && a.maxY + 1 >= b.minY) {
+a.minX = Math.min(a.minX, b.minX); a.minY = Math.min(a.minY, b.minY);
+a.maxX = Math.max(a.maxX, b.maxX); a.maxY = Math.max(a.maxY, b.maxY);
+a.w = a.maxX - a.minX + 1; a.h = a.maxY - a.minY + 1;
+a.area += b.area;
+blobs.splice(j, 1);
+merged = true;
+break;
+}
+}
+if (merged) break;
+}
+}
+
+blobs.forEach(b => { b.cx = (b.minX + b.maxX) / 2; b.cy = (b.minY + b.maxY) / 2; });
+
+// 4. Обновление треков с памятью класса и масштабируемым допуском
+const updatedTracks = [];
+const usedTracks = new Set();
+
+for (const b of blobs) {
+let best = null;
+let bestDist = Math.max(10, Math.max(b.w, b.h) * 0.6);
+
+for (const tr of tracks) {
+if (usedTracks.has(tr.id)) continue;
+const d = Math.hypot((tr.cx + tr.vx) - b.cx, (tr.cy + tr.vy) - b.cy);
+if (d < bestDist) { bestDist = d; best = tr; }
+}
+
+const ratio = b.w / b.h;
+if (best) {
+usedTracks.add(best.id);
+best.vx = 0.75 * best.vx + 0.25 * (b.cx - best.cx);
+best.vy = 0.75 * best.vy + 0.25 * (b.cy - best.cy);
+best.cx = b.cx; best.cy = b.cy;
+best.minX = b.minX; best.minY = b.minY; best.w = b.w; best.h = b.h;
+best.age++; best.lost = 0;
+
+const speed = Math.hypot(best.vx, best.vy);
+if ((ratio >= 1.1 && b.area >= 10) || (b.area >= 14 && speed > 0.4)) best.carScore += 2;
+else if (b.h > b.w * 1.15 && speed <= 0.5) best.pedScore += 2;
+
+if (best.carScore >= 3) { best.label = "Авто"; best.color = "#00e676"; }
+else if (best.pedScore >= 3 && best.carScore < 2) { best.label = "Человек"; best.color = "#29b6f6"; }
+updatedTracks.push(best);
+} else {
+let label = "Объект", color = "#fbbc04", carScore = 0, pedScore = 0;
+if (ratio >= 1.15 && b.area >= 12) { label = "Авто"; color = "#00e676"; carScore = 3; }
+else if (b.h > b.w * 1.2 && b.h >= 4) { label = "Человек"; color = "#29b6f6"; pedScore = 3; }
+
+updatedTracks.push({
+id: nextId++, cx: b.cx, cy: b.cy, vx: 0, vy: 0,
+minX: b.minX, minY: b.minY, w: b.w, h: b.h,
+label, color, carScore, pedScore, age: 1, lost: 0
+});
+}
+}
+
+for (const tr of tracks) {
+if (!usedTracks.has(tr.id) && tr.lost < 3 && tr.age >= 3) {
+tr.lost++; tr.cx += tr.vx; tr.cy += tr.vy;
+tr.minX += tr.vx; tr.minY += tr.vy;
+updatedTracks.push(tr);
+}
+}
+tracks = updatedTracks;
+
+// 5. Отрисовка
+if (showMask) {
+ctx.fillStyle = "#000";
+ctx.fillRect(0, 0, out.width, out.height);
+const sx = out.width / GW, sy = out.height / GH;
+ctx.fillStyle = "#fff";
+for (let y = 0; y < GH; y++) {
+for (let x = 0; x < GW; x++) {
+if (mask[y * GW + x]) ctx.fillRect(x * sx, y * sy, sx, sy);
+}
+}
+} else {
+ctx.drawImage(vid, 0, 0, out.width, out.height);
+}
+
+const sx = out.width / GW, sy = out.height / GH;
+for (const tr of tracks) {
+if (tr.age < 2) continue;
+const speed = Math.hypot(tr.vx, tr.vy);
+const rx = tr.minX * sx, ry = tr.minY * sy, rw = tr.w * sx, rh = tr.h * sy;
+
+ctx.strokeStyle = tr.color;
+ctx.lineWidth = 2.5;
+ctx.strokeRect(rx, ry, rw, rh);
+
+ctx.fillStyle = tr.color;
+ctx.font = "bold 13px system-ui";
+ctx.fillText(`#${tr.id} ${tr.label} v:${speed.toFixed(1)}`, rx, Math.max(15, ry - 4));
+
+if (speed > 0.15) {
+ctx.beginPath();
+ctx.moveTo(tr.cx * sx, tr.cy * sy);
+ctx.lineTo((tr.cx + tr.vx * 6) * sx, (tr.cy + tr.vy * 6) * sy);
+ctx.stroke();
+}
+}
+
+const dt = (performance.now() - t0).toFixed(1);
+document.getElementById("stats").textContent =
+`Активных треков: ${tracks.filter(t => t.age >= 2).length} | Расчёт: ${dt} мс`;
+}
+
+function loop() {
+if (!paused && !vid.paused && !vid.ended) processFrame();
+requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
