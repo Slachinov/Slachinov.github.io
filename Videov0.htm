@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>S-Bits v2: Устойчивый трекинг</title>
+<style>
+body { font-family: system-ui, sans-serif; margin: 10px; background: #121212; color: #eee; text-align: center; }
+.controls { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-bottom: 8px; }
+button, label.btn {
+padding: 9px 12px; background: #1a73e8; color: #fff; border: none; border-radius: 6px;
+font-size: 13px; cursor: pointer; display: inline-block;
+}
+button.sec { background: #333; }
+button.active { background: #00897b; }
+input[type="file"] { display: none; }
+canvas { width: 100%; max-width: 640px; border: 1px solid #444; border-radius: 6px; background: #000; }
+.stats { font-family: monospace; font-size: 13px; color: #8ab4f8; margin-top: 6px; }
+.slider-box { margin: 6px auto; max-width: 400px; font-size: 13px; color: #bbb; }
+</style>
+</head>
+<body>
+
+<h3>S-Bits v2: Память класса и сглаживание</h3>
+<div class="controls">
+<label class="btn">📁 Видео <input type="file" id="fileInput" accept="video/*"></label>
+<button onclick="startCamera()">📷 Камера</button>
+<button class="sec" id="pauseBtn" onclick="togglePause()">⏸️ Пауза</button>
+<button class="sec" id="maskBtn" onclick="toggleMask()">👁️ Маска</button>
+<button class="sec" onclick="resetBg()">🔄 Фон</button>
+</div>
+
+<div class="slider-box">
+Порог: <span id="thVal">32</span>
+<input type="range" id="thresh" min="10" max="75" value="32" oninput="document.getElementById('thVal').textContent=this.value">
+</div>
+
+<video id="vid" playsinline muted loop style="display:none;"></video>
+<canvas id="out" width="480" height="360"></canvas>
+<div class="stats" id="stats">Загрузите видео или включите камеру</div>
+
+<script>
+const vid = document.getElementById("vid");
+const out = document.getElementById("out");
+const ctx = out.getContext("2d");
+
+const GW = 80, GH = 60;
+const off = document.createElement("canvas");
+off.width = GW; off.height = GH;
+const octx = off.getContext("2d", { willReadFrequently: true });
+
+let bg = null;
+let tracks = []; // Постоянные треки с памятью класса и сглаженной скоростью
+let nextId = 1;
+let running = false;
+let paused = false;
+let showMask = false;
+
+document.getElementById("fileInput").addEventListener("change", e => {
+const file = e.target.files[0];
+if (!file) return;
+vid.srcObject = null;
+vid.src = URL.createObjectURL(file);
+vid.play();
+resetBg();
+if (!running) { running = true; requestAnimationFrame(loop); }
+});
+
+async function startCamera() {
+try {
+const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+vid.src = "";
+vid.srcObject = stream;
+vid.play();
+resetBg();
+if (!running) { running = true; requestAnimationFrame(loop); }
+} catch (err) {
+alert("Ошибка доступа к камере: " + err.message);
+}
+}
+
+function resetBg() { bg = null; tracks = []; nextId = 1; }
+
+function togglePause() {
+paused = !paused;
+if (paused) vid.pause(); else vid.play();
+document.getElementById("pauseBtn").textContent = paused ? "▶️ Пуск" : "⏸️ Пауза";
+}
+
+function toggleMask() {
+showMask = !showMask;
+document.getElementById("maskBtn").classList.toggle("active", showMask);
+}
+
+function processFrame() {
+const t0 = performance.now();
+octx.drawImage(vid, 0, 0, GW, GH);
+const img = octx.getImageData(0, 0, GW, GH).data;
+
+const gray = new Float32Array(GW * GH);
+for (let i = 0; i < GW * GH; i++) {
+const p = i * 4;
+gray[i] = 0.3 * img[p] + 0.59 * img[p + 1] + 0.11 * img[p + 2];
+}
+
+if (!bg) { bg = new Float32Array(gray); return; }
+
+const thresh = Number(document.getElementById("thresh").value);
+const mask = new Uint8Array(GW * GH);
+
+for (let i = 0; i < GW * GH; i++) {
+const diff = Math.abs(gray[i] - bg[i]);
+if (diff > thresh) {
+mask[i] = 1;
+bg[i] = 0.985 * bg[i] + 0.015 * gray[i];
+} else {
+bg[i] = 0.92 * bg[i] + 0.08 * gray[i];
+}
+}
+
+// Сборка связных силуэтов (теперь ловим даже удалённые объекты от 3 клеток!)
+const visited = new Uint8Array(GW * GH);
+const blobs = [];
+
+for (let y = 0; y < GH; y++) {
+for (let x = 0; x < GW; x++) {
+const idx = y * GW + x;
+if (mask[idx] && !visited[idx]) {
+const q = [idx];
+visited[idx] = 1;
+let minX = x, maxX = x, minY = y, maxY = y, area = 0;
+
+while (q.length) {
+const cur = q.pop();
+const cx = cur % GW, cy = (cur / GW) | 0;
+area++;
+if (cx < minX) minX = cx; if (cx > maxX) maxX = cx;
+if (cy < minY) minY = cy; if (cy > maxY) maxY = cy;
+
+for (let dy = -1; dy <= 1; dy++) {
+for (let dx = -1; dx <= 1; dx++) {
+const nx = cx + dx, ny = cy + dy;
+if (nx >= 0 && nx < GW && ny >= 0 && ny < GH) {
+const nidx = ny * GW + nx;
+if (mask[nidx] && !visited[nidx]) {
+visited[nidx] = 1;
+q.push(nidx);
+}
+}
+}
+}
+}
+
+const w = maxX - minX + 1, h = maxY - minY + 1;
+if (area >= 3 && (w >= 2 || h >= 2)) {
+blobs.push({ minX, maxX, minY, maxY, w, h, area, cx: (minX + maxX) / 2, cy: (minY + maxY) / 2 });
+}
+}
+}
+}
+
+// --- ОБНОВЛЕНИЕ ТРЕКОВ С ПАМЯТЬЮ КЛАССА И EMA-СГЛАЖИВАНИЕМ ---
+const updatedTracks = [];
+const usedTracks = new Set();
+
+for (const b of blobs) {
+// Ищем ближайший существующий трек с учётом его предсказанной позиции (cx + vx, cy + vy)
+let best = null, bestDist = 10;
+for (const tr of tracks) {
+if (usedTracks.has(tr.id)) continue;
+const predX = tr.cx + tr.vx;
+const predY = tr.cy + tr.vy;
+const d = Math.hypot(predX - b.cx, predY - b.cy);
+if (d < bestDist) { bestDist = d; best = tr; }
+}
+
+const ratio = b.w / b.h;
+const density = b.area / (b.w * b.h);
+
+if (best) {
+usedTracks.add(best.id);
+// Плавное сглаживание скорости (чтобы цифры не прыгали!)
+const rawVx = b.cx - best.cx;
+const rawVy = b.cy - best.cy;
+best.vx = 0.75 * best.vx + 0.25 * rawVx;
+best.vy = 0.75 * best.vy + 0.25 * rawVy;
+best.cx = b.cx; best.cy = b.cy;
+best.minX = b.minX; best.minY = b.minY; best.w = b.w; best.h = b.h;
+best.age++;
+best.lost = 0;
+
+const speed = Math.hypot(best.vx, best.vy);
+
+// Повышаем уверенность класса (если однажды стал "Авто", помнит это до горизонта!)
+if ((ratio >= 1.1 && b.area >= 9) || (b.area >= 10 && speed > 0.45)) {
+best.carScore += 2;
+} else if (b.h >= b.w && speed <= 0.45 && b.area <= 14) {
+best.pedScore += 1;
+}
+
+if (best.carScore >= 3) { best.label = "Авто"; best.color = "#00e676"; }
+else if (best.pedScore >= 4 && best.carScore < 2) { best.label = "Человек"; best.color = "#29b6f6"; }
+
+updatedTracks.push(best);
+} else {
+// Новый объект
+let label = "Объект", color = "#fbbc04", carScore = 0, pedScore = 0;
+if (ratio >= 1.15 && b.area >= 10) { label = "Авто"; color = "#00e676"; carScore = 3; }
+else if (ratio <= 0.8 && b.h >= 3 && density >= 0.45) { label = "Человек"; color = "#29b6f6"; pedScore = 2; }
+
+updatedTracks.push({
+id: nextId++, cx: b.cx, cy: b.cy, vx: 0, vy: 0,
+minX: b.minX, minY: b.minY, w: b.w, h: b.h,
+label, color, carScore, pedScore, age: 1, lost: 0
+});
+}
+}
+
+// Сохраняем пропавшие на 1-2 кадра объекты (чтобы рамка не мигала за столбами)
+for (const tr of tracks) {
+if (!usedTracks.has(tr.id) && tr.lost < 3 && tr.age >= 3) {
+tr.lost++;
+tr.cx += tr.vx; tr.cy += tr.vy;
+tr.minX += tr.vx; tr.minY += tr.vy;
+updatedTracks.push(tr);
+}
+}
+tracks = updatedTracks;
+
+// --- ОТРИСОВКА ---
+if (showMask) {
+ctx.fillStyle = "#000";
+ctx.fillRect(0, 0, out.width, out.height);
+const sx = out.width / GW, sy = out.height / GH;
+ctx.fillStyle = "#fff";
+for (let y = 0; y < GH; y++) {
+for (let x = 0; x < GW; x++) {
+if (mask[y * GW + x]) ctx.fillRect(x * sx, y * sy, sx, sy);
+}
+}
+} else {
+ctx.drawImage(vid, 0, 0, out.width, out.height);
+}
+
+const sx = out.width / GW, sy = out.height / GH;
+for (const tr of tracks) {
+if (tr.age < 2) continue; // Отсекаем однокадровые случайные блики!
+const speed = Math.hypot(tr.vx, tr.vy);
+const rx = tr.minX * sx, ry = tr.minY * sy, rw = tr.w * sx, rh = tr.h * sy;
+
+ctx.strokeStyle = tr.color;
+ctx.lineWidth = 2.5;
+ctx.strokeRect(rx, ry, rw, rh);
+
+ctx.fillStyle = tr.color;
+ctx.font = "bold 13px system-ui";
+ctx.fillText(`#${tr.id} ${tr.label} v:${speed.toFixed(1)}`, rx, Math.max(15, ry - 4));
+
+if (speed > 0.15) {
+ctx.beginPath();
+ctx.moveTo(tr.cx * sx, tr.cy * sy);
+ctx.lineTo((tr.cx + tr.vx * 6) * sx, (tr.cy + tr.vy * 6) * sy);
+ctx.stroke();
+}
+}
+
+const dt = (performance.now() - t0).toFixed(1);
+document.getElementById("stats").textContent =
+`Активных треков: ${tracks.filter(t => t.age >= 2).length} | Расчёт: ${dt} мс`;
+}
+
+function loop() {
+if (!paused && !vid.paused && !vid.ended) {
+processFrame();
+}
+requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
