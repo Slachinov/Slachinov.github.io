@@ -1,327 +1,235 @@
-<!doctype html>
-<html>
+<!DOCTYPE html>
+<html lang="ru">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>S-Bits: Уличный трекер (Авто / Люди)</title>
 <style>
-html,
-body{
-width:100%;
-height:100%;
-margin:0;
+body { font-family: system-ui, sans-serif; margin: 10px; background: #121212; color: #eee; text-align: center; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-bottom: 10px; }
+button, label.btn {
+padding: 10px 14px; background: #1a73e8; color: #fff; border: none; border-radius: 6px;
+font-size: 14px; cursor: pointer; display: inline-block;
 }
+button.sec { background: #333; }
+input[type="file"] { display: none; }
+canvas { width: 100%; max-width: 640px; border: 1px solid #444; border-radius: 6px; background: #000; }
+.stats { font-family: monospace; font-size: 13px; color: #8ab4f8; margin-top: 6px; }
+.slider-box { margin: 8px auto; max-width: 400px; font-size: 13px; color: #bbb; }
 </style>
-<script src="js/qqv34.js"></script>
-<script src="js/qqns1.js"></script>
-<script type="module" src="js/console.js"></script>
 </head>
 <body>
-<script type="module">
 
-const ns = qq.ns();
+<h3>S-Bits: Трекинг улицы из окна</h3>
+<div class="controls">
+<label class="btn">
+📁 Выбрать видео
+<input type="file" id="fileInput" accept="video/*">
+</label>
+<button onclick="startCamera()">📷 Камера</button>
+<button class="sec" onclick="resetBg()">🔄 Сброс фона</button>
+</div>
 
-// --- APP ---
-ns.set('app', qq.ce({
-tag: 'div',
-style: {
-position: 'absolute',
-top: '0',
-left: '0',
-width: '100%',
-height: '100%',
-overflow: 'hidden',
-background: '#fff'
-}
-}));
+<div class="slider-box">
+Порог чувствительности: <span id="thVal">28</span>
+<input type="range" id="thresh" min="10" max="70" value="28" oninput="document.getElementById('thVal').textContent=this.value">
+</div>
 
-// --- СЛОЙ 1: ЧАТ ---
-ns.set('chat', qq.ce({
-tag: 'div',
-parent: ns.get('app'),
-style: {
-position: 'absolute',
-top: '0',
-left: '0',
-width: '100%',
-height: '100%',
-display: 'flex',
-flexDirection: 'column',
-background: '#fff'
-}
-}));
+<video id="vid" playsinline muted loop style="display:none;"></video>
+<canvas id="out" width="480" height="360"></canvas>
+<div class="stats" id="stats">Загрузите видео улицы или включите камеру</div>
 
-// шапка
-const header = qq.ce({
-tag: 'div',
-parent: ns.get('chat'),
-style: {
-display: 'flex',
-alignItems: 'center',
-gap: '10px',
-padding: '10px',
-borderBottom: '1px solid #eee',
-flexShrink: '0'
-}
+<script>
+const vid = document.getElementById("vid");
+const out = document.getElementById("out");
+const ctx = out.getContext("2d");
+
+// Низкое разрешение для анализа S-Bits (быстро и без шума листвы!)
+const GW = 80, GH = 60;
+const off = document.createElement("canvas");
+off.width = GW; off.height = GH;
+const octx = off.getContext("2d", { willReadFrequently: true });
+
+let bg = null; // Фоновая модель улицы
+let prevTracks = []; // Память трекинга (предыдущие позиции объектов)
+let running = false;
+
+// --- 1. ЗАПУСК ВИДЕО ИЗ ГАЛЕРЕИ ИЛИ КАМЕРЫ ---
+document.getElementById("fileInput").addEventListener("change", e => {
+const file = e.target.files[0];
+if (!file) return;
+vid.srcObject = null;
+vid.src = URL.createObjectURL(file);
+vid.play();
+bg = null;
+if (!running) { running = true; requestAnimationFrame(loop); }
 });
 
-qq.ce({
-tag: 'button',
-parent: header,
-it: '≡',
-style: { fontSize: '22px', border: 'none', background: 'none', cursor: 'pointer' },
-event: {
-click: function() {
-ns.get('sidebar').style.display = 'flex';
+async function startCamera() {
+try {
+const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+vid.src = "";
+vid.srcObject = stream;
+vid.play();
+bg = null;
+if (!running) { running = true; requestAnimationFrame(loop); }
+} catch (err) {
+alert("Для прямого доступа к камере Chrome требует HTTPS или localhost. Проще снять видео стандартной камерой и нажать «Выбрать видео»!");
 }
 }
-});
 
-qq.ce({
-tag: 'div',
-parent: header,
-it: 'Чат',
-style: { fontSize: '18px', fontWeight: 'bold' }
-});
+function resetBg() { bg = null; prevTracks = []; }
 
-// сообщения
-ns.set('messages', qq.ce({
-tag: 'div',
-parent: ns.get('chat'),
-style: { flex: '1', overflowY: 'auto', padding: '10px' }
-}));
+// --- 2. СТРУКТУРНЫЙ АНАЛИЗ (S-BITS) + ТРЕКИНГ ---
+function processFrame() {
+const t0 = performance.now();
+octx.drawImage(vid, 0, 0, GW, GH);
+const img = octx.getImageData(0, 0, GW, GH).data;
 
-// --- РЕДАКТОР ---
-ns.set('editor', qq.ce({
-tag: 'div',
-parent: ns.get('chat'),
-style: {
-display: 'flex',
-flexDirection: 'column',
-gap: '8px',
-padding: '8px',
-borderTop: '1px solid #eee',
-background: '#fff',
-flexShrink: '0',
-boxSizing: 'border-box'
+// Перевод в яркость (1 число на клетку)
+const gray = new Float32Array(GW * GH);
+for (let i = 0; i < GW * GH; i++) {
+const p = i * 4;
+gray[i] = 0.3 * img[p] + 0.59 * img[p + 1] + 0.11 * img[p + 2];
 }
-}));
 
-const editor = ns.get('editor');
+if (!bg) { bg = new Float32Array(gray); return; }
 
-// РЯД 1 — только поле ввода
-const input = qq.ce({
-tag: 'textarea',
-parent: editor,
-attr: { placeholder: 'Сообщение...', rows: '1' },
-style: {
-width: '100%',
-boxSizing: 'border-box',
-resize: 'none',
-border: '1px solid #ddd',
-borderRadius: '20px',
-padding: '10px 14px',
-fontSize: '16px',
-outline: 'none',
-maxHeight: '120px',
-overflowY: 'auto'
-},
-event: {
-input: function() {
-this.style.height = 'auto';
-this.style.height = this.scrollHeight + 'px';
-}
-}
-});
+const thresh = Number(document.getElementById("thresh").value);
+const mask = new Uint8Array(GW * GH);
 
-// РЯД 2 — кнопки, как в оригинале
-const toolbar = qq.ce({
-tag: 'div',
-parent: editor,
-style: {
-display: 'flex',
-flexDirection: 'row',
-justifyContent: 'space-between',
-alignItems: 'center',
-width: '100%'
-}
-});
-
-// слева — +
-qq.ce({
-tag: 'button',
-parent: toolbar,
-it: '+',
-style: { width: '36px', height: '36px', borderRadius: '50%', border: 'none', background: 'none', fontSize: '22px', cursor: 'pointer' }
-});
-
-// справа — группа кнопок
-const toolbarRight = qq.ce({
-tag: 'div',
-parent: toolbar,
-style: {
-display: 'flex',
-flexDirection: 'row',
-alignItems: 'center',
-gap: '4px'
-}
-});
-
-
-// --- запоминаем высоту ---
-let savedInputHeight = '';
-
-
-const expandBtn = qq.ce({
-tag: 'button',
-parent: toolbarRight,
-it: '⤢',
-style: { width: '36px', height: '36px', border: 'none', background: 'none', fontSize: '20px', cursor: 'pointer' },
-event: {
-click: function() {
-if (expandBtn.it === '⤢') {
-  // запоминаем, какая была высота
-  savedInputHeight = input.style.height || input.offsetHeight + 'px';
-
-
-  editor.style.position = 'absolute';
-  editor.style.top = '5px';
-  editor.style.left = '5px';
-  editor.style.right = '5px';
-  editor.style.bottom = '5px';
-  editor.style.width = 'auto';
-  editor.style.height = 'auto';
-  editor.style.zIndex = '10';
-  editor.style.border = '1px solid #ddd';
-  editor.style.borderRadius = '16px';
-
-
-  input.style.maxHeight = 'none';
-  input.style.flex = '1';
-  input.style.height = 'auto';
-
-
-  expandBtn.it = '⤡'; // меняем иконку на той же кнопке
+// Вычитание фона + плавная адаптация фона к свету/теням
+for (let i = 0; i < GW * GH; i++) {
+const diff = Math.abs(gray[i] - bg[i]);
+if (diff > thresh) {
+mask[i] = 1;
+bg[i] = 0.98 * bg[i] + 0.02 * gray[i]; // Движущийся объект медленно впитывается в фон
 } else {
-  // возвращаем как было
-  editor.style.position = '';
-  editor.style.top = '';
-  editor.style.left = '';
-  editor.style.right = '';
-  editor.style.bottom = '';
-  editor.style.width = '';
-  editor.style.height = '';
-  editor.style.zIndex = '';
-  editor.style.borderRadius = '';
+bg[i] = 0.90 * bg[i] + 0.10 * gray[i]; // Пустой асфальт обновляется быстро
+}
+}
 
+// Поиск связных областей (объектов)
+const visited = new Uint8Array(GW * GH);
+const blobs = [];
 
-  input.style.maxHeight = '120px';
-  input.style.flex = '';
-  input.style.height = savedInputHeight; // восстанавливаем запомненную высоту
+for (let y = 0; y < GH; y++) {
+for (let x = 0; x < GW; x++) {
+const idx = y * GW + x;
+if (mask[idx] && !visited[idx]) {
+const q = [idx];
+visited[idx] = 1;
+let minX = x, maxX = x, minY = y, maxY = y;
+const pts = [];
 
+while (q.length) {
+const cur = q.pop();
+const cx = cur % GW, cy = (cur / GW) | 0;
+pts.push([cx, cy]);
+if (cx < minX) minX = cx; if (cx > maxX) maxX = cx;
+if (cy < minY) minY = cy; if (cy > maxY) maxY = cy;
 
-  expandBtn.it = '⤢';
+// Проверяем соседей (с допуском в 1 клетку для склейки лобового стекла)
+for (let dy = -1; dy <= 1; dy++) {
+for (let dx = -1; dx <= 1; dx++) {
+const nx = cx + dx, ny = cy + dy;
+if (nx >= 0 && nx < GW && ny >= 0 && ny < GH) {
+const nidx = ny * GW + nx;
+if (mask[nidx] && !visited[nidx]) {
+visited[nidx] = 1;
+q.push(nidx);
 }
 }
 }
-});
-
-qq.ce({
-tag: 'button',
-parent: toolbarRight,
-it: '🎤',
-style: { width: '36px', height: '36px', border: 'none', background: 'none', fontSize: '18px', cursor: 'pointer' }
-});
-
-qq.ce({
-tag: 'button',
-parent: toolbarRight,
-it: '↑',
-style: {
-width: '36px', height: '36px', borderRadius: '50%',
-border: 'none', background: '#007aff', color: '#fff',
-fontSize: '18px', cursor: 'pointer', flexShrink: '0'
-}
-});
-
-
-
-// --- СЛОЙ 2: СПИСОК ВЕТОК ---
-// Теперь это оверлей на весь экран: слева панель, справа полупрозрачный фон
-ns.set('sidebar', qq.ce({
-tag: 'div',
-parent: ns.get('app'),
-style: {
-position: 'absolute',
-top: '0', left: '0',
-width: '100%', height: '100%',
-display: 'none',
-flexDirection: 'row',
-zIndex: '20'
-}
-}));
-
-const sidebar = ns.get('sidebar');
-
-// Левая часть — сам список, как было
-const sidebarPanel = qq.ce({
-tag: 'div',
-parent: sidebar,
-style: {
-width: '80%',
-maxWidth: '300px',
-height: '100%',
-background: '#f5f5f5',
-borderRight: '1px solid #ddd',
-display: 'flex',
-flexDirection: 'column',
-flexShrink: '0'
-}
-});
-
-qq.ce({
-tag: 'div',
-parent: sidebarPanel,
-it: 'Ветки',
-style: { padding: '14px', fontWeight: 'bold', borderBottom: '1px solid #ddd' }
-});
-
-
-qq.ce({
-tag: 'div',
-parent: sidebarPanel,
-it: 'Ветка 1',
-style: { padding: '12px 14px', borderBottom: '1px solid #eee', cursor: 'pointer' },
-event: { click: function() { sidebar.style.display = 'none'; } }
-});
-
-
-qq.ce({
-tag: 'div',
-parent: sidebarPanel,
-it: 'Ветка 2',
-style: { padding: '12px 14px', borderBottom: '1px solid #eee', cursor: 'pointer' },
-event: { click: function() { sidebar.style.display = 'none'; } }
-});
-
-
-// Правая часть — полупрозрачное затемнение, тап закрывает
-qq.ce({
-tag: 'div',
-parent: sidebar,
-style: {
-flex: '1',
-height: '100%',
-background: 'rgba(0,0,0,0.35)',
-cursor: 'pointer'
-},
-event: {
-click: function() {
-sidebar.style.display = 'none';
 }
 }
-});
 
+const w = maxX - minX + 1;
+const h = maxY - minY + 1;
+// Отсекаем мелкий шум (листву, птиц)
+if (pts.length >= 6 && w >= 2 && h >= 3) {
+blobs.push({ minX, maxX, minY, maxY, w, h, area: pts.length, pts });
+}
+}
+}
+}
 
+// Снятие структурных S-Bits (геометрия + профиль + трекинг скорости)
+const currentTracks = [];
+ctx.drawImage(vid, 0, 0, out.width, out.height);
+const sx = out.width / GW, sy = out.height / GH;
+
+for (const b of blobs) {
+const cx = (b.minX + b.maxX) / 2;
+const cy = (b.minY + b.maxY) / 2;
+const ratio = b.w / b.h; // Отношение ширины к высоте
+const density = b.area / (b.w * b.h); // Плотность заполнения
+
+// Считаем ширину верхней трети (крыша/голова) и нижней трети (кузов/ноги)
+let topW = 0, botW = 0;
+const topLim = b.minY + b.h / 3;
+const botLim = b.maxY - b.h / 3;
+for (const [px, py] of b.pts) {
+if (py <= topLim) topW++;
+if (py >= botLim) botW++;
+}
+
+// Поиск ближайшего следа с прошлого кадра (Трекинг)
+let vx = 0, vy = 0;
+const match = prevTracks.find(t => Math.hypot(t.cx - cx, t.cy - cy) < 12);
+if (match) {
+vx = cx - match.cx;
+vy = cy - match.cy;
+}
+const speed = Math.hypot(vx, vy);
+currentTracks.push({ cx, cy });
+
+// Классификация по правилам S-Bits
+let label = "Объект";
+let color = "#fbbc04";
+
+if (ratio >= 1.15 && b.area >= 14) {
+label = "Авто";
+color = "#00e676";
+} else if (ratio <= 0.85 && b.h >= 5 && density >= 0.45) {
+label = "Человек";
+color = "#29b6f6";
+} else if (ratio > 0.85 && ratio < 1.15 && b.area >= 20) {
+label = "Авто (в анфас)";
+color = "#00e676";
+}
+
+// Отрисовка рамки, подписи и вектора движения
+const rx = b.minX * sx, ry = b.minY * sy, rw = b.w * sx, rh = b.h * sy;
+ctx.strokeStyle = color;
+ctx.lineWidth = 2.5;
+ctx.strokeRect(rx, ry, rw, rh);
+
+ctx.fillStyle = color;
+ctx.font = "bold 14px system-ui";
+ctx.fillText(`${label} (v:${speed.toFixed(1)})`, rx, Math.max(16, ry - 5));
+
+// Рисуем стрелку намерения (куда едет/идёт объект)
+if (speed > 0.2) {
+ctx.beginPath();
+ctx.moveTo(cx * sx, cy * sy);
+ctx.lineTo((cx + vx * 5) * sx, (cy + vy * 5) * sy);
+ctx.stroke();
+}
+}
+
+prevTracks = currentTracks;
+const dt = (performance.now() - t0).toFixed(1);
+document.getElementById("stats").textContent =
+`Объектов в кадре: ${blobs.length} | Время расчёта S-Bits: ${dt} мс (память: ~19 КБ)`;
+}
+
+function loop() {
+if (!vid.paused && !vid.ended) {
+processFrame();
+}
+requestAnimationFrame(loop);
+}
 </script>
 </body>
 </html>
