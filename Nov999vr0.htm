@@ -1,49 +1,209 @@
-
 <!DOCTYPE html>
-<html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Структурное зрение (T-bits) на чистом JS</title>
+<style>
+body { font-family: system-ui, sans-serif; max-width: 720px; margin: 20px auto; padding: 0 15px; background: #f8f9fa; color: #222; }
+.wrap { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start; }
+canvas { background: #fff; border: 2px solid #333; cursor: crosshair; touch-action: none; border-radius: 4px; }
+.panel { flex: 1; min-width: 260px; background: #fff; padding: 15px; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.08); }
+button { padding: 8px 12px; margin: 4px 4px 4px 0; cursor: pointer; border: 1px solid #ccc; border-radius: 4px; background: #eee; font-size: 14px; }
+button:hover { background: #e0e0e0; }
+.primary { background: #1a73e8; color: #fff; border-color: #1a73e8; }
+.primary:hover { background: #1557b0; }
+.result { font-size: 22px; font-weight: bold; color: #1a73e8; margin: 10px 0; }
+.tokens { font-family: monospace; background: #f1f3f4; padding: 8px; border-radius: 4px; font-size: 13px; word-break: break-word; }
+input { padding: 7px; width: 70px; font-size: 14px; border: 1px solid #ccc; border-radius: 4px; }
+</style>
+</head>
 <body>
-<button id="test">Проверить DOS AI MCP</button>
-<pre id="result"></pre>
+
+<h3>Интерактивный детектор структурных токенов</h3>
+<div class="wrap">
+<div>
+<canvas id="cv" width="360" height="360"></canvas><br>
+<button onclick="clearGrid()">Очистить</button>
+<button onclick="setMode(1)" id="btnDraw" class="primary">Рисовать</button>
+<button onclick="setMode(0)" id="btnErase">Стирать</button>
+</div>
+
+<div class="panel">
+<div>Распознано:</div>
+<div class="result" id="label">Пусто</div>
+
+<div>Выделенные примитивы:</div>
+<div class="tokens" id="stats">Отрезков: 0</div>
+
+<div style="margin-top:10px;">Структурный паспорт (T-bits):</div>
+<div class="tokens" id="signature">[]</div>
+
+<hr style="margin:15px 0; border:none; border-top:1px solid #eee;">
+<div><b>Обучить с 1 примера (One-Shot):</b></div>
+<p style="font-size:13px; color:#555; margin:5px 0;">Нарисуйте свою букву (например П, С, Н, О, Ш) и запишите её структуру в память:</p>
+<input type="text" id="newChar" placeholder="Буква" maxlength="5">
+<button class="primary" onclick="teach()">Запомнить</button>
+</div>
+</div>
 
 <script>
-document.getElementById('test').onclick = async () => {
-const result = document.getElementById('result')
-result.innerText = 'Запрос...'
+const N = 12; // Размер сетки 12x12
+const CELL = 360 / N;
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
 
-try {
-const response = await fetch(
-'https://dosai.pro/api/mcp',
-{
-method: 'POST',
-headers: {
-'Content-Type': 'application/json',
-'Accept': 'application/json, text/event-stream'
-},
-body: JSON.stringify({
-jsonrpc: '2.0',
-id: 1,
-method: 'initialize',
-params: {
-protocolVersion: '2025-03-26',
-capabilities: {},
-clientInfo: {
-name: 'qq-test',
-version: '1.0'
-}
-}
-})
-}
-)
+let grid = Array.from({ length: N }, () => Array(N).fill(0));
+let drawing = false;
+let paintVal = 1;
 
-result.innerText =
-'HTTP: ' + response.status + '\n' +
-await response.text()
+// База знаний: структурная подпись -> название символа
+const memory = {
+"УГОЛ_ЛВ": "Буква Г",
+"СТЫК_Т_ВЕРХ": "Буква Т",
+"УГОЛ_ЛВ+УГОЛ_ПВ": "Буква П",
+"УГОЛ_ЛВ+УГОЛ_ЛН": "Буква С",
+"УГОЛ_ЛВ+УГОЛ_ЛН+УГОЛ_ПВ+УГОЛ_ПН": "Прямоугольник / О",
+"ПЕРЕКРЕСТИЕ": "Плюс (+)"
+};
 
-} catch (e) {
-result.innerText =
-'Ошибка: ' + e.message
+function setMode(v) {
+paintVal = v;
+document.getElementById("btnDraw").className = v === 1 ? "primary" : "";
+document.getElementById("btnErase").className = v === 0 ? "primary" : "";
+}
+
+function clearGrid() {
+grid = Array.from({ length: N }, () => Array(N).fill(0));
+update();
+}
+
+// --- 1. ЭКСТРАКТОР ЛИНИЙ И УЗЛОВ (T-BITS) ---
+function analyze(g) {
+const lines = [];
+
+// Горизонтальные отрезки (длина >= 3)
+for (let y = 0; y < N; y++) {
+let s = -1;
+for (let x = 0; x <= N; x++) {
+if (x < N && g[y][x] === 1) { if (s === -1) s = x; }
+else if (s !== -1) {
+if (x - s >= 3) lines.push({ type: "H", x1: s, y1: y, x2: x - 1, y2: y });
+s = -1;
 }
 }
+}
+
+// Вертикальные отрезки (длина >= 3)
+for (let x = 0; x < N; x++) {
+let s = -1;
+for (let y = 0; y <= N; y++) {
+if (y < N && g[y][x] === 1) { if (s === -1) s = y; }
+else if (s !== -1) {
+if (y - s >= 3) lines.push({ type: "V", x1: x, y1: s, x2: x, y2: y - 1 });
+s = -1;
+}
+}
+}
+
+// Поиск структурных связей между отрезками
+const tokens = [];
+const hLines = lines.filter(l => l.type === "H");
+const vLines = lines.filter(l => l.type === "V");
+
+for (const h of hLines) {
+for (const v of vLines) {
+// Пересечение или касание по координатам
+if (v.x1 >= h.x1 && v.x1 <= h.x2 && h.y1 >= v.y1 && h.y1 <= v.y2) {
+const atLeft = v.x1 === h.x1;
+const atRight = v.x1 === h.x2;
+const atTop = h.y1 === v.y1;
+const atBottom = h.y1 === v.y2;
+
+if (atTop && atLeft) tokens.push("УГОЛ_ЛВ");
+else if (atTop && atRight) tokens.push("УГОЛ_ПВ");
+else if (atBottom && atLeft) tokens.push("УГОЛ_ЛН");
+else if (atBottom && atRight) tokens.push("УГОЛ_ПН");
+else if (atTop) tokens.push("СТЫК_Т_ВЕРХ");
+else if (atBottom) tokens.push("СТЫК_Т_НИЗ");
+else if (!atLeft && !atRight && !atTop && !atBottom) tokens.push("ПЕРЕКРЕСТИЕ");
+}
+}
+}
+
+tokens.sort(); // Сортируем для канонической записи структуры
+return { lines, tokens };
+}
+
+// --- 2. ОТРИСОВКА И ИНТЕРФЕЙС ---
+function update() {
+ctx.clearRect(0, 0, 360, 360);
+
+// Пиксели и сетка
+for (let y = 0; y < N; y++) {
+for (let x = 0; x < N; x++) {
+if (grid[y][x]) {
+ctx.fillStyle = "#333";
+ctx.fillRect(x * CELL, y * CELL, CELL, CELL);
+}
+ctx.strokeStyle = "#e0e0e0";
+ctx.lineWidth = 1;
+ctx.strokeRect(x * CELL, y * CELL, CELL, CELL);
+}
+}
+
+const { lines, tokens } = analyze(grid);
+
+// Подсвечиваем найденные линии поверх рисунка (красные - H, синие - V)
+lines.forEach(l => {
+ctx.strokeStyle = l.type === "H" ? "#e53935" : "#1e88e5";
+ctx.lineWidth = 4;
+ctx.beginPath();
+ctx.moveTo((l.x1 + 0.5) * CELL, (l.y1 + 0.5) * CELL);
+ctx.lineTo((l.x2 + 0.5) * CELL, (l.y2 + 0.5) * CELL);
+ctx.stroke();
+});
+
+const sig = tokens.join("+");
+document.getElementById("stats").textContent =
+`Горизонталей: ${lines.filter(l => l.type === "H").length}, Вертикалей: ${lines.filter(l => l.type === "V").length}`;
+document.getElementById("signature").textContent = tokens.length ? JSON.stringify(tokens) : "[]";
+
+if (!lines.length) document.getElementById("label").textContent = "Пусто";
+else document.getElementById("label").textContent = memory[sig] || "Неизвестная структура";
+}
+
+function teach() {
+const name = document.getElementById("newChar").value.trim();
+const { tokens } = analyze(grid);
+if (!name || !tokens.length) return alert("Нарисуйте фигуру с углами/стыками и введите название!");
+memory[tokens.join("+")] = "Буква " + name;
+document.getElementById("newChar").value = "";
+update();
+}
+
+function handlePointer(e) {
+if (!drawing) return;
+const rect = cv.getBoundingClientRect();
+const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+const x = Math.floor((clientX - rect.left) / CELL);
+const y = Math.floor((clientY - rect.top) / CELL);
+if (x >= 0 && x < N && y >= 0 && y < N && grid[y][x] !== paintVal) {
+grid[y][x] = paintVal;
+update();
+}
+}
+
+cv.addEventListener("mousedown", e => { drawing = true; handlePointer(e); });
+cv.addEventListener("mousemove", handlePointer);
+window.addEventListener("mouseup", () => drawing = false);
+
+cv.addEventListener("touchstart", e => { drawing = true; handlePointer(e); });
+cv.addEventListener("touchmove", handlePointer);
+window.addEventListener("touchend", () => drawing = false);
+
+update();
 </script>
 </body>
 </html>
