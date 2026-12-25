@@ -21,16 +21,16 @@ canvas { width: 100%; max-width: 640px; border: 1px solid #444; border-radius: 6
 <h3>Сценарий 1: Параллелепипед (без лишних граней)</h3>
 <div class="controls">
 <label class="btn">📁 Фото <input type="file" id="fileInput" accept="image/*"></label>
-<button onclick="startCamera()">📷 Камера</button>
-<button class="sec active" id="autoBoxBtn" onclick="toggleAutoBox()">🤖 Авто-коробка</button>
-<button class="sec" onclick="resetScene()">🔄 Сброс</button>
+<button type="button" onclick="startCamera()">📷 Камера</button>
+<button type="button" class="sec active" id="autoBoxBtn" onclick="toggleAutoBox()">🤖 Авто-коробка</button>
+<button type="button" class="sec" onclick="resetScene()">🔄 Сброс</button>
 </div>
 <div class="controls">
-<button class="sec active" id="ceilBtn" onclick="toggleFace('ceiling')">Потолок</button>
-<button class="sec active" id="wallsBtn" onclick="toggleFace('walls')">Стены</button>
-<button class="sec" id="floorBtn" onclick="toggleFace('floor')">Пол</button>
-<button class="sec" onclick="addOpening('window')">🪟 +Окно</button>
-<button class="sec" onclick="addOpening('door')">🚪 +Дверь</button>
+<button type="button" class="sec active" id="ceilBtn" onclick="toggleFace('ceiling')">Потолок</button>
+<button type="button" class="sec active" id="wallsBtn" onclick="toggleFace('walls')">Стены</button>
+<button type="button" class="sec" id="floorBtn" onclick="toggleFace('floor')">Пол</button>
+<button type="button" onclick="addOpening('window')">🪟 +Окно</button>
+<button type="button" onclick="addOpening('door')">🚪 +Дверь</button>
 </div>
 <div class="hint">Тяните жёлтые углы или добавленные проёмы. Двойной тап по проёму — удалить. Тап по кадру — проверка объёма.</div>
 
@@ -41,18 +41,22 @@ canvas { width: 100%; max-width: 640px; border: 1px solid #444; border-radius: 6
 <script>
 const out = document.getElementById("out"), ctx = out.getContext("2d");
 const vid = document.getElementById("vid");
+const stats = document.getElementById("stats");
 const GW = 80, GH = 106;
 const off = document.createElement("canvas");
 off.width = GW; off.height = GH;
 const octx = off.getContext("2d", { willReadFrequently: true });
 
-let sourceImg = null, mode = "none";
+window.addEventListener("error", (e) => {
+stats.textContent = `ERR: ${e.message} (строка ${e.lineno || "?"})`;
+});
+
+let sourceImg = null, mode = "none", rafId = 0;
 let autoBox = true;
 let dragTarget = null;
-let testPt = null; // { x, y, inside } для проверки принадлежности объёму
+let testPt = null;
 let lastTapTime = 0, lastTapOp = -1;
 
-// Опциональные грани: пол выключен по умолчанию
 const facesEnabled = { ceiling: true, walls: true, floor: false };
 
 let box = {
@@ -65,11 +69,326 @@ vpX: 0.38,
 vpY: 0.42
 };
 
-// По умолчанию ни окон, ни дверей нет
 let openings = [];
+
+function stopCamera() {
+cancelAnimationFrame(rafId);
+rafId = 0;
+vid.pause();
+if (vid.srcObject) {
+vid.srcObject.getTracks().forEach(t => t.stop());
+vid.srcObject = null;
+}
+}
 
 function toggleFace(name) {
 facesEnabled[name] = !facesEnabled[name];
-document.getElementById(name === "ceiling" ? "ceilBtn" : name === "walls" ? "wallsBtn" : "floorBtn")
-.classList.toggle("active", facesEnabled[name]);
-if (mode
+const id = name === "ceiling" ? "ceilBtn" : name === "walls" ? "wallsBtn" : "floorBtn";
+document.getElementById(id).classList.toggle("active", facesEnabled[name]);
+if (mode === "image") renderOnce();
+}
+
+function addOpening(kind) {
+openings.push({
+kind,
+x: 0.5,
+y: kind === "window" ? 0.42 : 0.62,
+w: kind === "window" ? 0.22 : 0.14,
+h: kind === "window" ? 0.22 : 0.34
+});
+if (mode === "image") renderOnce();
+}
+
+function resetScene() {
+box = {
+tl: { x: 0.08, y: 0.18 },
+tr: { x: 0.92, y: 0.22 },
+bl: { x: 0.08, y: 0.88 },
+br: { x: 0.92, y: 0.88 },
+depth: 0.34,
+vpX: 0.38,
+vpY: 0.42
+};
+openings = [];
+testPt = null;
+if (mode === "image") renderOnce();
+}
+
+fileInput.onchange = (e) => {
+const file = e.target.files[0];
+if (!file) return;
+stopCamera();
+const url = URL.createObjectURL(file);
+const img = new Image();
+img.onload = () => {
+sourceImg = img;
+mode = "image";
+fitCanvas(img.naturalWidth, img.naturalHeight);
+if (autoBox) estimateBoxFromImage();
+renderOnce();
+URL.revokeObjectURL(url);
+};
+img.src = url;
+};
+
+async function startCamera() {
+try {
+if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+stats.textContent = "Нет mediaDevices (нужен HTTPS)";
+return;
+}
+stats.textContent = "Запрашиваю камеру...";
+stopCamera();
+sourceImg = null;
+const stream = await navigator.mediaDevices.getUserMedia({
+video: { facingMode: { ideal: "environment" } },
+audio: false
+});
+vid.srcObject = stream;
+await vid.play();
+fitCanvas(vid.videoWidth || 480, vid.videoHeight || 640);
+mode = "video";
+rafId = requestAnimationFrame(loop);
+} catch (err) {
+stats.textContent = `Камера: ${err.name}: ${err.message}`;
+}
+}
+
+function fitCanvas(w, h) {
+if (!w || !h) return;
+out.width = 480;
+out.height = Math.round(480 * (h / w));
+}
+
+function toggleAutoBox() {
+autoBox = !autoBox;
+autoBoxBtn.classList.toggle("active", autoBox);
+}
+
+function median(arr) {
+const s = arr.slice().sort((a, b) => a - b);
+return s[s.length >> 1] || 0;
+}
+
+function estimateBoxFromImage() {
+const src = mode === "image" ? sourceImg : vid;
+if (!src) return;
+octx.drawImage(src, 0, 0, GW, GH);
+const data = octx.getImageData(0, 0, GW, GH).data;
+
+const rs = [], gs = [], bs = [];
+for (let y = 0; y < 6; y++) {
+for (let x = 0; x < GW; x++) {
+const i = (y * GW + x) * 4;
+rs.push(data[i]); gs.push(data[i + 1]); bs.push(data[i + 2]);
+}
+}
+const refR = median(rs), refG = median(gs), refB = median(bs);
+
+const hitY = new Array(GW).fill(GH * 0.25);
+for (let x = 0; x < GW; x++) {
+let streak = 0;
+for (let y = 6; y < Math.floor(GH * 0.55); y++) {
+const i = (y * GW + x) * 4;
+const d = Math.hypot(data[i] - refR, data[i + 1] - refG, data[i + 2] - refB);
+if (d > 34) {
+streak++;
+if (streak >= 3) { hitY[x] = y - 2; break; }
+} else streak = 0;
+}
+}
+
+const leftMed = median(hitY.slice(0, Math.floor(GW * 0.25))) / GH;
+const rightMed = median(hitY.slice(Math.floor(GW * 0.75))) / GH;
+
+const alpha = mode === "video" ? 0.85 : 0.35;
+box.tl.y = box.tl.y * alpha + Math.max(0.06, Math.min(0.45, leftMed)) * (1 - alpha);
+box.tr.y = box.tr.y * alpha + Math.max(0.06, Math.min(0.45, rightMed)) * (1 - alpha);
+box.vpX = box.vpX * alpha + (rightMed > leftMed ? 0.28 : 0.72) * (1 - alpha);
+box.vpY = (box.tl.y + box.tr.y) * 0.5 + 0.24;
+}
+
+function getCornersPx() {
+const w = out.width, h = out.height;
+const tl = { x: box.tl.x * w, y: box.tl.y * h };
+const tr = { x: box.tr.x * w, y: box.tr.y * h };
+const bl = { x: box.bl.x * w, y: box.bl.y * h };
+const br = { x: box.br.x * w, y: box.br.y * h };
+const vp = { x: box.vpX * w, y: box.vpY * h };
+
+const lerp = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+const t = box.depth;
+return {
+tl, tr, bl, br, vp,
+btl: lerp(tl, vp, t),
+btr: lerp(tr, vp, t),
+bbl: lerp(bl, vp, t),
+bbr: lerp(br, vp, t)
+};
+}
+
+function isInsidePoly(px, py, pts) {
+let inside = false;
+for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+const xi = pts[i].x, yi = pts[i].y, xj = pts[j].x, yj = pts[j].y;
+const intersect = ((yi > py) !== (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) || 1e-6) + xi);
+if (intersect) inside = !inside;
+}
+return inside;
+}
+
+function isInsideRoomVolume(nx, ny) {
+for (const op of openings) {
+if (Math.abs(nx - op.x) <= op.w / 2 && Math.abs(ny - op.y) <= op.h / 2) {
+return { inside: false, reason: op.kind === "window" ? "в проёме окна" : "в проёме двери" };
+}
+}
+const c = getCornersPx();
+const px = nx * out.width, py = ny * out.height;
+if (isInsidePoly(px, py, [c.tl, c.tr, c.br, c.bl])) {
+return { inside: true, reason: "внутри объёма" };
+}
+return { inside: false, reason: "вне коробки" };
+}
+
+function poly(pts, fill, stroke) {
+ctx.beginPath();
+pts.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+ctx.closePath();
+if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 2; ctx.stroke(); }
+}
+
+function drawOpenings() {
+const w = out.width, h = out.height;
+openings.forEach(op => {
+const rx = (op.x - op.w / 2) * w, ry = (op.y - op.h / 2) * h;
+const rw = op.w * w, rh = op.h * h;
+
+ctx.save();
+ctx.setLineDash([6, 4]);
+ctx.strokeStyle = op.kind === "window" ? "#38bdf8" : "#f97316";
+ctx.lineWidth = 2;
+ctx.strokeRect(rx, ry, rw, rh);
+ctx.fillStyle = op.kind === "window" ? "rgba(56,189,248,0.16)" : "rgba(249,115,22,0.16)";
+ctx.fillRect(rx, ry, rw, rh);
+ctx.setLineDash([]);
+ctx.fillStyle = "#fff";
+ctx.font = "bold 11px system-ui";
+ctx.fillText(op.kind === "window" ? "ОКНО (вне)" : "ДВЕРЬ (вне)", rx + 5, ry + 14);
+ctx.restore();
+});
+}
+
+function renderOnce() {
+const src = mode === "image" ? sourceImg : vid;
+if (!src) return;
+if (mode === "image" && !src.naturalWidth) return;
+if (mode === "video" && (!vid.videoWidth || vid.readyState < 2)) return;
+
+const t0 = performance.now();
+if (autoBox && mode === "video") estimateBoxFromImage();
+
+ctx.drawImage(src, 0, 0, out.width, out.height);
+const c = getCornersPx();
+
+if (facesEnabled.ceiling) poly([c.tl, c.tr, c.btr, c.btl], "rgba(250, 204, 21, 0.16)", "#facc15");
+if (facesEnabled.walls) {
+poly([c.tl, c.btl, c.bbl, c.bl], "rgba(56, 189, 248, 0.14)", "#38bdf8");
+poly([c.tr, c.btr, c.bbr, c.br], "rgba(167, 139, 250, 0.14)", "#a78bfa");
+}
+if (facesEnabled.floor) poly([c.bl, c.br, c.bbr, c.bbl], "rgba(52, 211, 153, 0.14)", "#34d399");
+
+poly([c.btl, c.btr, c.bbr, c.bbl], null, "rgba(255,255,255,0.45)");
+drawOpenings();
+
+ctx.fillStyle = "#fb7185";
+ctx.beginPath(); ctx.arc(c.vp.x, c.vp.y, 5, 0, Math.PI * 2); ctx.fill();
+
+const handles = [box.tl, box.tr, box.bl, box.br];
+handles.forEach((h, i) => {
+ctx.fillStyle = "#facc15"; ctx.strokeStyle = "#111"; ctx.lineWidth = 2;
+ctx.beginPath(); ctx.arc(h.x * out.width, h.y * out.height, 8, 0, Math.PI * 2);
+ctx.fill(); ctx.stroke();
+ctx.fillStyle = "#111"; ctx.font = "bold 10px system-ui";
+ctx.fillText(i + 1, h.x * out.width - 3, h.y * out.height + 3.5);
+});
+
+if (testPt) {
+ctx.fillStyle = testPt.inside ? "#34d399" : "#fb7185";
+ctx.beginPath(); ctx.arc(testPt.x * out.width, testPt.y * out.height, 6, 0, Math.PI * 2); ctx.fill();
+}
+
+const ptInfo = testPt ? ` | точка: ${testPt.reason}` : "";
+stats.textContent = `проёмов: ${openings.length}${ptInfo} | ${(performance.now() - t0).toFixed(1)} мс`;
+}
+
+function getPointerNorm(e) {
+const rect = out.getBoundingClientRect();
+return {
+x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
+};
+}
+
+function onDown(e) {
+const p = getPointerNorm(e);
+const handles = [box.tl, box.tr, box.bl, box.br];
+for (let i = 0; i < handles.length; i++) {
+if (Math.hypot(handles[i].x - p.x, handles[i].y - p.y) < 0.07) {
+dragTarget = { kind: "corner", index: i };
+autoBox = false; autoBoxBtn.classList.remove("active");
+return;
+}
+}
+for (let i = openings.length - 1; i >= 0; i--) {
+const op = openings[i];
+if (Math.abs(p.x - op.x) <= op.w / 2 && Math.abs(p.y - op.y) <= op.h / 2) {
+const now = Date.now();
+if (lastTapOp === i && now - lastTapTime < 320) {
+openings.splice(i, 1);
+lastTapOp = -1;
+if (mode === "image") renderOnce();
+return;
+}
+lastTapOp = i; lastTapTime = now;
+dragTarget = { kind: "opening", index: i };
+return;
+}
+}
+const res = isInsideRoomVolume(p.x, p.y);
+testPt = { x: p.x, y: p.y, inside: res.inside, reason: res.reason };
+dragTarget = null;
+if (mode === "image") renderOnce();
+}
+
+function onMove(e) {
+if (!dragTarget) return;
+e.preventDefault();
+const p = getPointerNorm(e);
+const handles = [box.tl, box.tr, box.bl, box.br];
+if (dragTarget.kind === "corner") {
+handles[dragTarget.index].x = p.x;
+handles[dragTarget.index].y = p.y;
+} else {
+const op = openings[dragTarget.index];
+op.x = p.x; op.y = p.y;
+}
+if (mode === "image") renderOnce();
+}
+
+function onUp() { dragTarget = null; }
+
+out.addEventListener("pointerdown", onDown);
+out.addEventListener("pointermove", onMove);
+window.addEventListener("pointerup", onUp);
+
+function loop() {
+if (mode === "video" && !vid.paused && !vid.ended) {
+renderOnce();
+rafId = requestAnimationFrame(loop);
+}
+}
+</script>
+</body>
+</html>
