@@ -1,10 +1,11 @@
 <!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Линии и угол комнаты</title>
+<title>Комната: грани и проёмы</title>
 <style>body{font-family:system-ui;margin:10px}canvas{width:100%;max-width:640px}input{margin-bottom:8px;max-width:100%}</style>
 <input type="file" id="pick" accept="image/*"><br>
-Мин. длина отрезка: <input type="range" id="len" min="10" max="80" value="25">
+Мин. длина отрезка: <input type="range" id="len" min="10" max="80" value="25"><br>
+<label><input type="checkbox" id="showLines" checked> показывать отрезки</label>
 <div id="info">Выберите фото</div>
 <canvas id="c"></canvas>
 <script>
@@ -15,9 +16,9 @@ if (!pick.files[0]) return;
 img = await createImageBitmap(pick.files[0], {imageOrientation:'from-image'});
 run();
 };
-len.onchange = () => img && run();
+len.onchange = showLines.onchange = () => img && run();
 
-// Шаг 1: отрезки прямых
+// 1. Отрезки
 function segments(W, H, rgba, minLen) {
 const N = W*H, g = new Float32Array(N), b = new Float32Array(N);
 for (let i=0;i<N;i++) g[i] = .3*rgba[4*i] + .6*rgba[4*i+1] + .1*rgba[4*i+2];
@@ -72,8 +73,9 @@ segs.push({x1:mx+lo*dx, y1:my+lo*dy, x2:mx+hi*dx, y2:my+hi*dy, mx, my, dx, dy, l
 return segs.sort((p,q)=>q.len-p.len);
 }
 
-// Шаг 2: три направления комнаты
+// 2. Направления
 const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const dot = (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
 function error(s, v) {
 const x=v[0]-v[2]*s.mx, y=v[1]-v[2]*s.my;
 return Math.abs(s.dx*y - s.dy*x) / (Math.hypot(x,y) || 1);
@@ -91,66 +93,180 @@ if (sum>score) { score=sum; best=v; }
 return best;
 }
 
-// Шаг 3: угол у потолка
+// 3. Угол
 function findCorner(vp, segs, W, H) {
+const groups = [0,1,2].map(g => segs.filter(s => s.group===g));
 let best=null, top=0;
-for (let y=H*.05; y<H*.75; y+=3) for (let x=W*.05; x<W*.95; x+=3) {
-const sum = (g, side) => segs.reduce((a,s) =>
-a + (s.group===g && Math.abs((x-s.mx)*s.dy-(y-s.my)*s.dx)<6 && side(s) ? s.len : 0), 0);
+function test(x, y) {
+const sum = (g, side) => {
+let a=0;
+for (const s of groups[g])
+if (Math.abs((x-s.mx)*s.dy-(y-s.my)*s.dx)<6 && side(s)) a+=s.len;
+return a;
+};
 const down = sum(0, s=>s.my>y), up = sum(0, s=>s.my<y-20);
 for (const [l,r] of [[1,2],[2,1]]) {
 const L = sum(l, s=>s.mx<x && s.my<y+10), R = sum(r, s=>s.mx>x && s.my<y+10);
 const score = Math.sqrt(L*R) * (1+down/(down+50)) / (1+up/50) * (1-y/H);
-if (score>top) {
+if (score>top) { top=score; best={x, y, l, r}; }
+}
+}
+for (let y=H*.05; y<H*.75; y+=7) for (let x=W*.05; x<W*.95; x+=7) test(x,y);
+if (!best) return null;
+const {x:bx, y:by} = best;
+for (let y=by-7; y<=by+7; y+=2) for (let x=bx-7; x<=bx+7; x+=2) test(x,y);
+const {x, y, l, r} = best;
 const ray = (g, sign) => {
 const v=vp[g], a=v[0]-v[2]*x, b=v[1]-v[2]*y, n=sign(a,b)/(Math.hypot(a,b)||1);
 return [a*n, b*n];
 };
-top=score;
-best={x, y, rays:[ray(0,(a,b)=>b<0?-1:1), ray(l,a=>a<0?1:-1), ray(r,a=>a<0?-1:1)]};
+return {x, y, l, r, rays:[ray(0,(a,b)=>b<0?-1:1), ray(l,a=>a<0?1:-1), ray(r,a=>a<0?-1:1)]};
+}
+
+// 4. Стена как плоскость: u от угла вдоль стены, v вниз от потолка
+function makeWall(vp, corner, side, W, H) {
+const f=.75*Math.max(W,H), cx=W/2, cy=H/2;
+const C=[(corner.x-cx)/f, (corner.y-cy)/f, 1];
+const dir = (g, ray) => {
+const v=vp[g], d=[(v[0]-cx*v[2])/f, (v[1]-cy*v[2])/f, v[2]];
+const sign = (d[0]-C[0]*d[2])*ray[0] + (d[1]-C[1]*d[2])*ray[1] < 0 ? -1 : 1;
+const n = sign/Math.hypot(...d);
+return d.map(a=>a*n);
+};
+const group = side ? corner.r : corner.l;
+const dh=dir(group, corner.rays[side?2:1]), dv=dir(0, corner.rays[0]), n=cross(dh,dv);
+return {
+group,
+to(px, py) {
+const r=[(px-cx)/f, (py-cy)/f, 1], t=dot(n,C)/dot(n,r);
+if (!(t>0 && t<8)) return null;
+const X=r.map((a,i)=>a*t-C[i]);
+return [dot(X,dh), dot(X,dv)];
+},
+back(u, v) {
+const X=C.map((a,i)=>a+u*dh[i]+v*dv[i]);
+return [f*X[0]/X[2]+cx, f*X[1]/X[2]+cy];
+}
+};
+}
+
+// 5. Проёмы
+function wallLines(wall, segs, group, axis) {
+const out=[];
+for (const s of segs) {
+if (s.group!==group) continue;
+const a=wall.to(s.x1,s.y1), b=wall.to(s.x2,s.y2);
+if (!a || !b) continue;
+const pos=(a[axis]+b[axis])/2, p=a[1-axis], q=b[1-axis];
+if (pos>.02 && Math.max(p,q)>0) out.push({pos, a:Math.min(p,q), b:Math.max(p,q)});
+}
+return out.slice(0,35);
+}
+function cover(lines, pos, a, b) { // какая доля стороны подтверждена
+const parts=lines.filter(l=>Math.abs(l.pos-pos)<.02 && l.b>a && l.a<b).sort((p,q)=>p.a-q.a);
+let sum=0, end=a;
+for (const l of parts) {
+const to=Math.min(l.b,b);
+if (to>end) { sum+=to-Math.max(end,l.a); end=to; }
+}
+return sum/(b-a);
+}
+function findOpenings(wall, segs) {
+const V=wallLines(wall, segs, 0, 0), Hs=wallLines(wall, segs, wall.group, 1);
+let door=null, win=null;
+for (const L of V) for (const R of V) {
+const w=R.pos-L.pos;
+if (w<.08 || w>.8) continue;
+const bottom=Math.max(L.b, R.b);
+for (const T of [...Hs.map(h=>h.pos), L.a, R.a]) {
+const h=bottom-T, k=h/w;
+if (T<.04 || w>.45 || k<1.8 || k>5) continue;
+const l=cover(V,L.pos,T,bottom), r=cover(V,R.pos,T,bottom);
+if (l<.4 || r<.4) continue;
+const score=(l+r)/2 * (.6+.4*cover(Hs,T,L.pos,R.pos)) * Math.sqrt(w*h);
+if (!door || score>door.score) door={u1:L.pos, u2:R.pos, v1:T, v2:bottom, score};
+}
+for (const T of Hs) for (const B of Hs) {
+const h=B.pos-T.pos, k=h/w;
+if (T.pos<.04 || k<.7 || k>2.2 || w<.15) continue;
+const s=[cover(V,L.pos,T.pos,B.pos), cover(V,R.pos,T.pos,B.pos),
+cover(Hs,T.pos,L.pos,R.pos), cover(Hs,B.pos,L.pos,R.pos)];
+if (Math.min(...s)<.3) continue;
+const score=(s[0]+s[1]+s[2]+s[3])/4 * Math.sqrt(w*h) / (1+T.pos);
+if (!win || score>win.score) win={u1:L.pos, u2:R.pos, v1:T.pos, v2:B.pos, score};
 }
 }
+return {door, win};
 }
-return best;
+
+// Рисование
+function path(pts) {
+ctx.beginPath();
+pts.forEach(p=>ctx.lineTo(p[0],p[1]));
+ctx.closePath();
+}
+function drawFaces({x, y, rays}, K) {
+const [down,left,right]=rays.map(([a,b])=>[a*K,b*K]);
+const C=[x,y], up=[0,-K];
+const add=(...v)=>v.reduce((p,q)=>[p[0]+q[0], p[1]+q[1]]);
+const face=(color,pts)=>{ path(pts); ctx.fillStyle=color; ctx.fill(); };
+face('rgba(255,210,0,.25)', [C, add(C,left), add(C,left,up), add(C,right,up), add(C,right)]);
+face('rgba(40,130,255,.2)', [C, add(C,left), add(C,left,down), add(C,down)]);
+face('rgba(255,60,60,.2)', [C, add(C,right), add(C,right,down), add(C,down)]);
+ctx.strokeStyle='#ff0'; ctx.lineWidth=3;
+for (const e of [down,left,right]) { path([C, add(C,e)]); ctx.stroke(); }
+}
+function drawOpening(o, color, name) {
+const pts=[[o.u1,o.v1],[o.u2,o.v1],[o.u2,o.v2],[o.u1,o.v2]].map(p=>o.wall.back(...p));
+path(pts); ctx.strokeStyle=color; ctx.lineWidth=5; ctx.stroke();
+ctx.fillStyle=color; ctx.font='bold 18px system-ui';
+ctx.fillText(name, pts[0][0]+4, pts[0][1]+20);
 }
 
 function run() {
-const k = Math.min(1, 640/Math.max(img.width,img.height));
-const W = c.width = Math.round(img.width*k), H = c.height = Math.round(img.height*k);
+const k=Math.min(1, 640/Math.max(img.width,img.height));
+const W=c.width=Math.round(img.width*k), H=c.height=Math.round(img.height*k);
 ctx.drawImage(img,0,0,W,H);
-const t0 = performance.now();
-const segs = segments(W, H, ctx.getImageData(0,0,W,H).data, +len.value);
-
-let corner = null;
-const assign = (v, n, ok, tol) => {
+const t0=performance.now();
+const segs=segments(W, H, ctx.getImageData(0,0,W,H).data, +len.value);
+const assign=(v,n,ok,tol)=>{
 if (v) for (const s of segs) if (s.group<0 && ok(s) && error(s,v)<tol) s.group=n;
 };
-const vertical = s => Math.abs(s.dy)>.98, other = s => !vertical(s);
-const v1 = findPoint(segs, vertical);
-assign(v1, 0, vertical, .035);
-const v2 = findPoint(segs, other);
-assign(v2, 1, other, .035);
+const vertical=s=>Math.abs(s.dy)>.98, other=s=>!vertical(s);
+const v1=findPoint(segs, vertical);
+assign(v1,0,vertical,.035);
+const v2=findPoint(segs, other);
+assign(v2,1,other,.035);
+let corner=null, door=null, win=null;
 if (v1 && v2) {
-const f = .75*Math.max(W,H), cx = W/2, cy = H/2;
-const ray = v => [(v[0]-cx*v[2])/f, (v[1]-cy*v[2])/f, v[2]];
-const d = cross(ray(v1), ray(v2));
-const v3 = [f*d[0]+cx*d[2], f*d[1]+cy*d[2], d[2]];
-assign(v3, 2, ()=>true, .05);
-corner = findCorner([v1,v2,v3], segs, W, H);
+const f=.75*Math.max(W,H), cx=W/2, cy=H/2;
+const ray=v=>[(v[0]-cx*v[2])/f, (v[1]-cy*v[2])/f, v[2]];
+const d=cross(ray(v1), ray(v2));
+const v3=[f*d[0]+cx*d[2], f*d[1]+cy*d[2], d[2]];
+assign(v3,2,()=>true,.05);
+const vp=[v1,v2,v3];
+corner=findCorner(vp, segs, W, H);
+if (corner) for (const side of [0,1]) {
+const wall=makeWall(vp, corner, side, W, H);
+const found=findOpenings(wall, segs);
+if (found.door && (!door || found.door.score>door.score)) door={...found.door, wall, side};
+if (found.win && (!win || found.win.score>win.score)) win={...found.win, wall, side};
 }
-
-ctx.fillStyle='rgba(0,0,0,.35)'; ctx.fillRect(0,0,W,H);
+// окно не может лежать поверх двери
+if (door && win && door.side===win.side && win.u1<door.u2 && win.u2>door.u1) win=null;
+}
+if (corner) drawFaces(corner, 3*Math.max(W,H));
+if (showLines.checked) {
 const colors=['#2f6','#f44','#39f'];
 for (const s of segs) {
 ctx.strokeStyle=colors[s.group]||'#999'; ctx.lineWidth=s.group<0?1:2;
-ctx.beginPath(); ctx.moveTo(s.x1,s.y1); ctx.lineTo(s.x2,s.y2); ctx.stroke();
+path([[s.x1,s.y1],[s.x2,s.y2]]); ctx.stroke();
 }
-if (corner) {
-const {x, y, rays} = corner;
-ctx.strokeStyle='#ff0'; ctx.lineWidth=4;
-for (const [dx,dy] of rays) { ctx.beginPath(); ctx.moveTo(x,y); ctx.lineTo(x+dx*W, y+dy*W); ctx.stroke(); }
 }
-info.textContent = `Отрезков: ${segs.length}, ${Math.round(performance.now()-t0)} мс` +
-(corner ? '' : ', угол не найден');
+if (door) drawOpening(door, '#f80', 'дверь?');
+if (win) drawOpening(win, '#0ff', 'окно?');
+const state=o=>o ? (o.side ? 'кандидат на правой стене' : 'кандидат на левой стене') : 'не найдено';
+info.innerHTML=`Угол: ${corner?'найден':'не найден'}<br>Дверь: ${state(door)}<br>Окно: ${state(win)}<br>`+
+`Отрезков: ${segs.length}, ${Math.round(performance.now()-t0)} мс`;
 }
 </script>
