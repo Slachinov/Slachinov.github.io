@@ -1,332 +1,296 @@
 <!DOCTYPE html>
-<html lang="ru">
-<head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>S-Bits: Параллелепипед + окна и двери</title>
-<style>
-body { font-family: system-ui, sans-serif; margin: 10px; background: #121212; color: #eee; text-align: center; }
-.controls { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-bottom: 8px; }
-button, label.btn { padding: 9px 12px; background: #1a73e8; color: #fff; border: none; border-radius: 6px; font-size: 13px; cursor: pointer; }
-button.sec { background: #333; }
-button.active { background: #00897b; }
-input[type="file"] { display: none; }
-canvas { width: 100%; max-width: 640px; border: 1px solid #444; border-radius: 6px; background: #000; touch-action: none; }
-.hint { font-size: 12px; color: #9ca3af; margin: 6px 0; }
-.stats { font-family: monospace; font-size: 12px; color: #8ab4f8; margin-top: 6px; }
-</style>
-</head>
-<body>
-
-<h3>Сценарий 1: Параллелепипед + проёмы (окна/двери)</h3>
-<div class="controls">
-<label class="btn">📁 Фото <input type="file" id="fileInput" accept="image/*"></label>
-<button onclick="startCamera()">📷 Камера</button>
-<button class="sec active" id="autoBoxBtn" onclick="toggleAutoBox()">🤖 Авто-коробка</button>
-<button class="sec active" id="facesBtn" onclick="toggleFaces()">🎨 Грани</button>
-<button class="sec" onclick="addOpening('window')">🪟 +Окно</button>
-<button class="sec" onclick="addOpening('door')">🚪 +Дверь</button>
-<button class="sec" onclick="resetScene()">🔄 Сброс</button>
-</div>
-<div class="hint">Тяните жёлтые углы коробки или центры проёмов; проёмы считаются внешними врезками</div>
-
-<video id="vid" playsinline muted style="display:none;"></video>
-<canvas id="out" width="480" height="640"></canvas>
-<div class="stats" id="stats">Загрузите фото или включите камеру</div>
-
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Осмотр комнаты</title>
+<style>body{font-family:system-ui;margin:10px}canvas,video{width:100%;max-width:640px}video{max-height:30vh}button{padding:8px 12px}#hint{font-size:22px;font-weight:bold;margin:8px 0}#info{font-size:13px}</style>
+<button id="cam">Камера</button> <button id="stop">Стоп</button> <button id="reset">Новая комната</button><br>
+Файл: <input type="file" id="pick" accept="image/*,video/*"><br>
+Потолок <input type="range" id="hr" min="2.3" max="3.8" step="0.1" value="3"> <b id="ht"></b><br>
+Камера <input type="range" id="cr" min="0.4" max="1.8" step="0.1" value="1"> <b id="ct"></b>
+<video id="vid" playsinline muted hidden></video>
+<div id="hint">Включите камеру или выберите файл</div>
+<canvas id="c"></canvas>
+<div id="info"></div>
 <script>
-const out = document.getElementById("out"), ctx = out.getContext("2d");
-const vid = document.getElementById("vid");
-const GW = 80, GH = 106;
-const off = document.createElement("canvas");
-off.width = GW; off.height = GH;
-const octx = off.getContext("2d", { willReadFrequently: true });
-
-let sourceImg = null, mode = "none";
-let autoBox = true, showFaces = true;
-let dragTarget = null; // { kind: 'corner'|'opening', index }
-
-let box = {
-tl: { x: 0.08, y: 0.18 },
-tr: { x: 0.92, y: 0.22 },
-bl: { x: 0.08, y: 0.88 },
-br: { x: 0.92, y: 0.88 },
-depth: 0.34,
-vpX: 0.38,
-vpY: 0.42
+const $=id=>document.getElementById(id), c=$('c'), ctx=c.getContext('2d',{willReadFrequently:true});
+const vid=$('vid'), frame=document.createElement('canvas');
+let timer=0, heading=0, lastAz=null, minH=0, maxH=0, seen={}, still=false;
+const labels=()=>{$('ht').textContent=$('hr').value+' м';$('ct').textContent=$('cr').value+' м';};
+labels();
+$('hr').onchange=$('cr').onchange=()=>{labels(); if(still) run();};
+function reset(){heading=minH=maxH=0; lastAz=null; seen={};}
+function stop(){
+clearInterval(timer); vid.pause();
+if(vid.srcObject){vid.srcObject.getTracks().forEach(t=>t.stop()); vid.srcObject=null;}
+}
+function grab(src,w,h){
+const k=Math.min(1,640/Math.max(w,h));
+frame.width=Math.round(w*k); frame.height=Math.round(h*k);
+frame.getContext('2d').drawImage(src,0,0,frame.width,frame.height);
+run();
+}
+async function play(){
+vid.hidden=false; still=false; await vid.play(); reset();
+const tick=()=>{if(!vid.paused && vid.videoWidth) grab(vid,vid.videoWidth,vid.videoHeight);};
+setTimeout(tick,1000); timer=setInterval(tick,5000);
+}
+$('cam').onclick=async()=>{
+stop();
+try{
+vid.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280}}});
+await play();
+}catch(e){$('hint').textContent='Камера: '+e.message;}
+};
+$('stop').onclick=stop;
+$('reset').onclick=()=>{reset(); if(still) run();};
+$('pick').onchange=async()=>{
+const f=$('pick').files[0]; if(!f) return;
+stop();
+if(f.type.startsWith('video')){vid.src=URL.createObjectURL(f); await play();}
+else{
+vid.hidden=true; still=true; reset();
+const b=await createImageBitmap(f,{imageOrientation:'from-image'});
+grab(b,b.width,b.height);
+}
 };
 
-// Врезки (окна и двери) — единственное, что не входит внутрь параллелепипеда
-let openings = [
-{ kind: "window", x: 0.68, y: 0.42, w: 0.26, h: 0.26, outward: true },
-{ kind: "door", x: 0.12, y: 0.56, w: 0.14, h: 0.36, outward: true }
-];
-
-function addOpening(kind) {
-openings.push({
-kind,
-x: 0.5,
-y: kind === "window" ? 0.42 : 0.62,
-w: kind === "window" ? 0.22 : 0.14,
-h: kind === "window" ? 0.22 : 0.34,
-outward: true
-});
-if (mode === "image") renderOnce();
+function segments(W,H,rgba){
+const N=W*H, g=new Float32Array(N), b=new Float32Array(N), mag=new Float32Array(N), ang=new Float32Array(N), used=new Uint8Array(N), order=[], segs=[];
+for(let i=0;i<N;i++) g[i]=.3*rgba[4*i]+.6*rgba[4*i+1]+.1*rgba[4*i+2];
+for(let y=1;y<H-1;y++) for(let x=1;x<W-1;x++){
+const i=y*W+x;
+b[i]=(g[i-W-1]+g[i-W]+g[i-W+1]+g[i-1]+g[i]+g[i+1]+g[i+W-1]+g[i+W]+g[i+W+1])/9;
+}
+for(let y=2;y<H-2;y++) for(let x=2;x<W-2;x++){
+const i=y*W+x;
+const gx=b[i-W+1]+2*b[i+1]+b[i+W+1]-b[i-W-1]-2*b[i-1]-b[i+W-1];
+const gy=b[i+W-1]+2*b[i+W]+b[i+W+1]-b[i-W-1]-2*b[i-W]-b[i-W+1];
+mag[i]=Math.hypot(gx,gy); ang[i]=Math.atan2(gy,gx);
+if(mag[i]>24) order.push(i);
+}
+order.sort((p,q)=>mag[q]-mag[p]);
+for(const seed of order){
+if(used[seed]) continue;
+const reg=[seed]; used[seed]=1;
+let sx=Math.cos(ang[seed]), sy=Math.sin(ang[seed]);
+for(let k=0;k<reg.length;k++){
+const a=Math.atan2(sy,sx);
+for(const d of [-W-1,-W,-W+1,-1,1,W-1,W,W+1]){
+const j=reg[k]+d;
+if(used[j]||mag[j]<=24) continue;
+let df=Math.abs(ang[j]-a); if(df>Math.PI) df=2*Math.PI-df;
+if(df<.39){used[j]=1; reg.push(j); sx+=Math.cos(ang[j]); sy+=Math.sin(ang[j]);}
+}
+}
+if(reg.length<15) continue;
+let w=0,mx=0,my=0,xx=0,yy=0,xy=0,lo=0,hi=0;
+for(const i of reg){w+=mag[i]; mx+=mag[i]*(i%W); my+=mag[i]*(i/W|0);}
+mx/=w; my/=w;
+for(const i of reg){const x=i%W-mx, y=(i/W|0)-my; xx+=mag[i]*x*x; yy+=mag[i]*y*y; xy+=mag[i]*x*y;}
+const t=.5*Math.atan2(2*xy,xx-yy), dx=Math.cos(t), dy=Math.sin(t);
+for(const i of reg){const p=(i%W-mx)*dx+((i/W|0)-my)*dy; lo=Math.min(lo,p); hi=Math.max(hi,p);}
+if(hi-lo<15 || Math.sqrt(Math.max(0,(xx+yy-Math.hypot(xx-yy,2*xy))/(2*w)))>2) continue;
+segs.push({x1:mx+lo*dx,y1:my+lo*dy,x2:mx+hi*dx,y2:my+hi*dy,mx,my,dx,dy,len:hi-lo,group:-1});
+}
+return segs.sort((p,q)=>q.len-p.len);
 }
 
-function resetScene() {
-box = {
-tl: { x: 0.08, y: 0.18 },
-tr: { x: 0.92, y: 0.22 },
-bl: { x: 0.08, y: 0.88 },
-br: { x: 0.92, y: 0.88 },
-depth: 0.34,
-vpX: 0.38,
-vpY: 0.42
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const clamp=x=>Math.max(0,Math.min(1,x));
+function error(s,v){
+const x=v[0]-v[2]*s.mx, y=v[1]-v[2]*s.my;
+return Math.abs(s.dx*y-s.dy*x)/(Math.hypot(x,y)||1);
+}
+function findPoint(all,ok){
+const pool=all.filter(s=>s.group<0&&s.len>=25&&ok(s)), top=pool.slice(0,80);
+const line=s=>cross([s.x1,s.y1,1],[s.x2,s.y2,1]);
+let best=null, score=0;
+for(let i=0;i<top.length;i++) for(let j=i+1;j<top.length;j++){
+const v=cross(line(top[i]),line(top[j])); let sum=0;
+for(const s of pool){const e=error(s,v); if(e<.035) sum+=s.len*(1-e/.035);}
+if(sum>score){score=sum; best=v;}
+}
+return best;
+}
+function findCorner(vp,segs,W,H){
+const groups=[0,1,2].map(g=>segs.filter(s=>s.group===g&&s.len>=25));
+let best=null, top=0;
+function test(x,y){
+const sum=(g,ok)=>{let a=0; for(const s of groups[g]) if(Math.abs((x-s.mx)*s.dy-(y-s.my)*s.dx)<6&&ok(s)) a+=s.len; return a;};
+const down=sum(0,s=>s.my>y), up=sum(0,s=>s.my<y-20);
+for(const [l,r] of [[1,2],[2,1]]){
+const score=Math.sqrt(sum(l,s=>s.mx<x&&s.my<y+10)*sum(r,s=>s.mx>x&&s.my<y+10))*(1+down/(down+50))/(1+up/50)*(1-y/H);
+if(score>top){top=score; best={x,y,l,r};}
+}
+}
+for(let y=H*.05;y<H*.75;y+=7) for(let x=W*.05;x<W*.95;x+=7) test(x,y);
+if(!best) return null;
+const {x:bx,y:by}=best;
+for(let y=by-7;y<=by+7;y+=2) for(let x=bx-7;x<=bx+7;x+=2) test(x,y);
+const {x,y,l,r}=best;
+const ray=(g,sign)=>{const v=vp[g], a=v[0]-v[2]*x, b=v[1]-v[2]*y, n=sign(a,b)/(Math.hypot(a,b)||1); return [a*n,b*n];};
+return {x,y,l,r,rays:[ray(0,(a,b)=>b<0?-1:1),ray(l,a=>a<0?1:-1),ray(r,a=>a<0?-1:1)]};
+}
+// стена в метрах: u от угла, v вниз от потолка
+function makeWall(vp,corner,side,W,H,rise){
+const f=.75*Math.max(W,H), cx=W/2, cy=H/2, C=[(corner.x-cx)/f,(corner.y-cy)/f,1];
+const dir=(g,ray)=>{
+const v=vp[g], d=[(v[0]-cx*v[2])/f,(v[1]-cy*v[2])/f,v[2]];
+const n=((d[0]-C[0]*d[2])*ray[0]+(d[1]-C[1]*d[2])*ray[1]<0?-1:1)/Math.hypot(...d);
+return d.map(a=>a*n);
 };
-openings = [
-{ kind: "window", x: 0.68, y: 0.42, w: 0.26, h: 0.26, outward: true },
-{ kind: "door", x: 0.12, y: 0.56, w: 0.14, h: 0.36, outward: true }
-];
-if (mode === "image") renderOnce();
+const group=side?corner.r:corner.l, dh=dir(group,corner.rays[side?2:1]), dv=dir(0,corner.rays[0]), n=cross(dh,dv);
+const m=rise/Math.max(.05,-dot(C,dv)); // метров в единице
+return {group,side,m,
+to(px,py){
+const r=[(px-cx)/f,(py-cy)/f,1], t=dot(n,C)/dot(n,r);
+if(!(t>0&&t<8)) return null;
+const X=r.map((a,i)=>a*t-C[i]);
+return [dot(X,dh)*m,dot(X,dv)*m];
+},
+back(u,v){
+const X=C.map((a,i)=>a+(u*dh[i]+v*dv[i])/m), z=Math.max(.05,X[2]);
+return [f*X[0]/z+cx,f*X[1]/z+cy];
 }
-
-fileInput.onchange = e => {
-const file = e.target.files[0];
-if (!file) return;
-const url = URL.createObjectURL(file);
-vid.pause();
-if (vid.srcObject) { vid.srcObject.getTracks().forEach(t => t.stop()); vid.srcObject = null; }
-const img = new Image();
-img.onload = () => {
-sourceImg = img; mode = "image";
-fitCanvas(img.naturalWidth, img.naturalHeight);
-if (autoBox) estimateBoxFromImage();
-renderOnce();
-};
-img.src = url;
-};
-
-async function startCamera() {
-try {
-sourceImg = null;
-if (vid.srcObject) vid.srcObject.getTracks().forEach(t => t.stop());
-vid.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
-vid.onloadedmetadata = () => {
-fitCanvas(vid.videoWidth, vid.videoHeight);
-vid.play();
-mode = "video";
-requestAnimationFrame(loop);
-};
-} catch (err) { alert("Ошибка камеры: " + err.message); }
-}
-
-function fitCanvas(w, h) {
-if (!w || !h) return;
-out.width = 480;
-out.height = Math.round(480 * (h / w));
-}
-
-function toggleAutoBox() { autoBox = !autoBox; autoBoxBtn.classList.toggle("active", autoBox); }
-function toggleFaces() { showFaces = !showFaces; facesBtn.classList.toggle("active", showFaces); if (mode === "image") renderOnce(); }
-
-function median(arr) {
-const s = arr.slice().sort((a, b) => a - b);
-return s[s.length >> 1] || 0;
-}
-
-function estimateBoxFromImage() {
-const src = mode === "image" ? sourceImg : vid;
-if (!src) return;
-octx.drawImage(src, 0, 0, GW, GH);
-const data = octx.getImageData(0, 0, GW, GH).data;
-
-const rs = [], gs = [], bs = [];
-for (let y = 0; y < 6; y++) {
-for (let x = 0; x < GW; x++) {
-const i = (y * GW + x) * 4;
-rs.push(data[i]); gs.push(data[i + 1]); bs.push(data[i + 2]);
-}
-}
-const refR = median(rs), refG = median(gs), refB = median(bs);
-
-const hitY = new Array(GW).fill(GH * 0.25);
-for (let x = 0; x < GW; x++) {
-let streak = 0;
-for (let y = 6; y < Math.floor(GH * 0.55); y++) {
-const i = (y * GW + x) * 4;
-const d = Math.hypot(data[i] - refR, data[i + 1] - refG, data[i + 2] - refB);
-if (d > 34) {
-streak++;
-if (streak >= 3) { hitY[x] = y - 2; break; }
-} else streak = 0;
-}
-}
-
-const leftMed = median(hitY.slice(0, Math.floor(GW * 0.25))) / GH;
-const rightMed = median(hitY.slice(Math.floor(GW * 0.75))) / GH;
-
-const alpha = mode === "video" ? 0.85 : 0.35;
-box.tl.y = box.tl.y * alpha + Math.max(0.06, Math.min(0.45, leftMed)) * (1 - alpha);
-box.tr.y = box.tr.y * alpha + Math.max(0.06, Math.min(0.45, rightMed)) * (1 - alpha);
-box.vpX = box.vpX * alpha + (rightMed > leftMed ? 0.28 : 0.72) * (1 - alpha);
-box.vpY = (box.tl.y + box.tr.y) * 0.5 + 0.24;
-}
-
-function getCornersPx() {
-const w = out.width, h = out.height;
-const tl = { x: box.tl.x * w, y: box.tl.y * h };
-const tr = { x: box.tr.x * w, y: box.tr.y * h };
-const bl = { x: box.bl.x * w, y: box.bl.y * h };
-const br = { x: box.br.x * w, y: box.br.y * h };
-const vp = { x: box.vpX * w, y: box.vpY * h };
-
-const lerp = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
-const t = box.depth;
-return {
-tl, tr, bl, br, vp,
-btl: lerp(tl, vp, t),
-btr: lerp(tr, vp, t),
-bbl: lerp(bl, vp, t),
-bbr: lerp(br, vp, t)
 };
 }
-
-function poly(pts, fill, stroke) {
-ctx.beginPath();
-pts.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
-ctx.closePath();
-if (fill) { ctx.fillStyle = fill; ctx.fill(); }
-if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 2; ctx.stroke(); }
+function lines(wall,segs,group,axis){
+const out=[];
+for(const s of segs){
+if(s.group!==group) continue;
+const a=wall.to(s.x1,s.y1), b=wall.to(s.x2,s.y2);
+if(!a||!b) continue;
+const pos=(a[axis]+b[axis])/2, p=a[1-axis], q=b[1-axis];
+if(pos>.05&&Math.max(p,q)>0) out.push({pos,a:Math.min(p,q),b:Math.max(p,q),len:s.len});
 }
-
-function drawOpenings() {
-const w = out.width, h = out.height;
-openings.forEach(op => {
-const rx = (op.x - op.w / 2) * w;
-const ry = (op.y - op.h / 2) * h;
-const rw = op.w * w;
-const rh = op.h * h;
-
-// Вырезаем врезку из заливки параллелепипеда (визуально — внешнее отверстие)
-ctx.save();
-ctx.globalCompositeOperation = "destination-out";
-ctx.fillStyle = "rgba(0,0,0,0.85)";
-ctx.fillRect(rx, ry, rw, rh);
-ctx.restore();
-
-ctx.save();
-ctx.setLineDash([6, 4]);
-ctx.strokeStyle = op.kind === "window" ? "#38bdf8" : "#f97316";
-ctx.lineWidth = 2;
-ctx.strokeRect(rx, ry, rw, rh);
-
-ctx.fillStyle = op.kind === "window" ? "rgba(56,189,248,0.12)" : "rgba(249,115,22,0.14)";
-ctx.fillRect(rx, ry, rw, rh);
-
-ctx.setLineDash([]);
-ctx.fillStyle = "#fff";
-ctx.font = "bold 11px system-ui";
-ctx.fillText(op.kind === "window" ? "ОКНО (вне)" : "ДВЕРЬ (вне)", rx + 5, ry + 14);
-ctx.restore();
-});
+return out;
 }
-
-function renderOnce() {
-const src = mode === "image" ? sourceImg : vid;
-if (!src) return;
-const t0 = performance.now();
-
-if (autoBox && mode === "video") estimateBoxFromImage();
-
-ctx.drawImage(src, 0, 0, out.width, out.height);
-const c = getCornersPx();
-
-if (showFaces) {
-poly([c.tl, c.tr, c.btr, c.btl], "rgba(250, 204, 21, 0.16)", "#facc15");
-poly([c.tl, c.btl, c.bbl, c.bl], "rgba(56, 189, 248, 0.14)", "#38bdf8");
-poly([c.tr, c.btr, c.bbr, c.br], "rgba(167, 139, 250, 0.14)", "#a78bfa");
-poly([c.bl, c.br, c.bbr, c.bbl], "rgba(52, 211, 153, 0.14)", "#34d399");
-drawOpenings();
+function cover(ls,pos,a,b){
+let sum=0,end=a;
+for(const l of ls.filter(l=>Math.abs(l.pos-pos)<.06&&l.b>a&&l.a<b).sort((p,q)=>p.a-q.a)){
+const to=Math.min(l.b,b);
+if(to>end){sum+=to-Math.max(end,l.a); end=to;}
 }
-
-poly([c.btl, c.btr, c.bbr, c.bbl], null, "rgba(255,255,255,0.55)");
-
-ctx.fillStyle = "#fb7185";
-ctx.beginPath(); ctx.arc(c.vp.x, c.vp.y, 5, 0, Math.PI * 2); ctx.fill();
-
-const handles = [box.tl, box.tr, box.bl, box.br];
-handles.forEach((h, i) => {
-ctx.fillStyle = "#facc15";
-ctx.strokeStyle = "#111";
-ctx.lineWidth = 2;
-ctx.beginPath(); ctx.arc(h.x * out.width, h.y * out.height, 8, 0, Math.PI * 2);
-ctx.fill(); ctx.stroke();
-ctx.fillStyle = "#111"; ctx.font = "bold 10px system-ui";
-ctx.fillText(i + 1, h.x * out.width - 3, h.y * out.height + 3.5);
-});
-
-stats.textContent = `проёмов: ${openings.length} | vp=(${box.vpX.toFixed(2)}, ${box.vpY.toFixed(2)}) | ${(performance.now() - t0).toFixed(1)} мс`;
+return clamp(sum/(b-a));
 }
-
-function getPointerNorm(e) {
-const rect = out.getBoundingClientRect();
-const clientX = e.touches ? e.touches[0].clientX : e.clientX;
-const clientY = e.touches ? e.touches[0].clientY : e.clientY;
-return {
-x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
-y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height))
-};
+function patch(wall,px,u1,u2,v1,v2){ // средняя яркость и пестрота
+let n=0,s=0,q=0;
+for(let i=1;i<10;i++) for(let j=1;j<10;j++){
+const [x,y]=wall.back(u1+(u2-u1)*i/10,v1+(v2-v1)*j/10).map(Math.round);
+if(x<0||y<0||x>=c.width||y>=c.height) continue;
+const k=4*(y*c.width+x), g=.3*px[k]+.6*px[k+1]+.1*px[k+2];
+n++; s+=g; q+=g*g;
 }
-
-function onDown(e) {
-const p = getPointerNorm(e);
-const handles = [box.tl, box.tr, box.bl, box.br];
-for (let i = 0; i < handles.length; i++) {
-if (Math.hypot(handles[i].x - p.x, handles[i].y - p.y) < 0.07) {
-dragTarget = { kind: "corner", index: i };
-autoBox = false; autoBoxBtn.classList.remove("active");
-return;
+return n<20?null:{mean:s/n,std:Math.sqrt(Math.max(0,q/n-(s/n)**2))};
+}
+function radiator(V,u1,u2,sill,floor){
+const x=V.filter(l=>l.pos>u1-.1&&l.pos<u2+.1&&l.a>sill-.05&&l.b<floor+.1&&l.b-l.a<.7).map(l=>l.pos).sort((a,b)=>a-b);
+const d=x.slice(1).map((v,i)=>v-x[i]).filter(v=>v>.03&&v<.15);
+if(d.length<4) return 0;
+const m=d.reduce((a,b)=>a+b)/d.length;
+return clamp(1-Math.sqrt(d.reduce((a,v)=>a+(v-m)**2,0)/d.length)/m);
+}
+function findOpenings(wall,segs,px,Hm){
+const V=lines(wall,segs,0,0), Hs=lines(wall,segs,wall.group,1);
+const long=a=>a.filter(l=>l.len>=25).slice(0,30), VL=long(V), HL=long(Hs);
+const ref=patch(wall,px,.1,1.5,.05,.4);
+const casing=(pos,a,b)=>Math.max(0,...[-.14,-.1,.1,.14].map(d=>cover(V,pos+d,a,b)));
+const shelves=(u1,u2,v1,v2)=>HL.filter(h=>h.pos>v1+.15&&h.pos<v2-.15&&Math.min(h.b,u2)-Math.max(h.a,u1)>(u2-u1)*.5).length;
+let door=null, win=null;
+for(const L of VL) for(const R of VL){
+const u1=L.pos,u2=R.pos,w=u2-u1;
+if(w<.6||w>2) continue;
+if(w<=1.15) for(const t of [...HL.map(h=>h.pos),L.a,R.a]){
+const h=Hm-t;
+if(h<1.8||h>2.4) continue;
+const sides=(cover(V,u1,t,t+1.2)+cover(V,u2,t,t+1.2))/2;
+if(sides<.35) continue;
+const f={стороны:sides,верх:cover(Hs,t,u1,u2),наличник:(casing(u1,t,t+1.2)+casing(u2,t,t+1.2))/2,высота:clamp(1-Math.abs(h-2.05)/.35),'без полок':clamp(1-shelves(u1,u2,t,t+1.5)/3)};
+const score=.3*f.стороны+.15*f.верх+.2*f.наличник+.15*f.высота+.2*f['без полок'];
+if(score>.45&&(!door||score>door.score)) door={u1,u2,v1:t,v2:Hm,score,f,wall};
+}
+for(const T of HL) for(const B of HL){
+const v1=T.pos,v2=B.pos,sill=Hm-v2;
+if(v1<.15||v2-v1<.8||v2-v1>2||sill<.4||sill>1.3) continue;
+const s=[cover(V,u1,v1,v2),cover(V,u2,v1,v2),cover(Hs,v1,u1,u2),cover(Hs,v2,u1,u2)];
+if(Math.min(s[0],s[1])<.25) continue;
+const p=patch(wall,px,u1,u2,v1,v2);
+const f={рама:(s[0]+s[1]+s[2]+s[3])/4,
+створки:Math.max(0,...VL.filter(l=>l.pos>u1+w*.25&&l.pos<u2-w*.25).map(l=>cover(V,l.pos,v1,v2))),
+откос:(casing(u1,v1,v2)+casing(u2,v1,v2))/2,
+стекло:p&&ref?clamp((Math.abs(p.mean-ref.mean)+p.std)/80):0,
+подоконник:clamp(1-Math.abs(sill-.85)/.5),
+радиатор:radiator(V,u1,u2,v2,Hm),
+'без полок':clamp(1-shelves(u1,u2,v1,v2)/4)};
+const score=.25*f.рама+.2*f.створки+.1*f.откос+.1*f.стекло+.1*f.подоконник+.1*f.радиатор+.15*f['без полок'];
+if(score>.45&&(!win||score>win.score)) win={u1,u2,v1,v2,score,f,wall};
 }
 }
-for (let i = openings.length - 1; i >= 0; i--) {
-const op = openings[i];
-if (Math.abs(p.x - op.x) <= op.w / 2 && Math.abs(p.y - op.y) <= op.h / 2) {
-dragTarget = { kind: "opening", index: i };
-return;
-}
-}
-dragTarget = null;
+if(door&&win&&win.u1<door.u2&&win.u2>door.u1){ if(win.score>door.score) door=null; else win=null; }
+return {door,win};
 }
 
-function onMove(e) {
-if (!dragTarget) return;
-e.preventDefault();
-const p = getPointerNorm(e);
-if (dragTarget.kind === "corner") {
-const handles = [box.tl, box.tr, box.bl, box.br];
-handles[dragTarget.index].x = p.x;
-handles[dragTarget.index].y = p.y;
-} else {
-const op = openings[dragTarget.index];
-op.x = p.x;
-op.y = p.y;
+function path(p){ctx.beginPath(); p.forEach(q=>ctx.lineTo(q[0],q[1])); ctx.closePath();}
+function draw(o,color,name){
+const p=[[o.u1,o.v1],[o.u2,o.v1],[o.u2,o.v2],[o.u1,o.v2]].map(q=>o.wall.back(...q));
+path(p); ctx.strokeStyle=color; ctx.lineWidth=4; ctx.stroke();
+ctx.fillStyle=color; ctx.font='bold 18px system-ui'; ctx.fillText(name,p[0][0]+4,p[0][1]+20);
 }
-if (mode === "image") renderOnce();
+const describe=(o,name)=>o?`${name}: ${o.score.toFixed(2)}, ${(o.u2-o.u1).toFixed(1)}×${(o.v2-o.v1).toFixed(1)} м<br>`+
+Object.entries(o.f).map(([k,v])=>`${k} ${v.toFixed(1)}`).join(', ')+'<br>':`${name}: в этом кадре нет<br>`;
+
+function run(){
+const W=c.width=frame.width, H=c.height=frame.height, t0=performance.now();
+ctx.drawImage(frame,0,0);
+const px=ctx.getImageData(0,0,W,H).data, segs=segments(W,H,px);
+const Hm=+$('hr').value, rise=Hm-$('cr').value;
+const assign=(v,n,ok,tol)=>{if(v) for(const s of segs) if(s.group<0&&ok(s)&&error(s,v)<tol) s.group=n;};
+const vertical=s=>Math.abs(s.dy)>.98, other=s=>!vertical(s);
+const v1=findPoint(segs,vertical); assign(v1,0,vertical,.035);
+const v2=findPoint(segs,other); assign(v2,1,other,.035);
+let corner=null, door=null, win=null, floor=false;
+if(v1&&v2){
+const f=.75*Math.max(W,H), cx=W/2, cy=H/2, ray=v=>[(v[0]-cx*v[2])/f,(v[1]-cy*v[2])/f,v[2]];
+const d2=ray(v2), d=cross(ray(v1),d2), v3=[f*d[0]+cx*d[2],f*d[1]+cy*d[2],d[2]];
+assign(v3,2,()=>true,.05);
+corner=findCorner([v1,v2,v3],segs,W,H);
+if(corner){
+// поворот камеры по направлению стен (с точностью до 90°)
+const q=Math.PI/2, az=Math.atan2(d2[0],d2[2]);
+if(lastAz!==null){
+let dz=lastAz-az; dz-=q*Math.round(dz/q);
+heading+=dz*180/Math.PI; minH=Math.min(minH,heading); maxH=Math.max(maxH,heading);
 }
-
-function onUp() { dragTarget = null; }
-
-out.addEventListener("pointerdown", onDown);
-out.addEventListener("pointermove", onMove);
-window.addEventListener("pointerup", onUp);
-
-function loop() {
-if (mode === "video" && !vid.paused && !vid.ended) {
-renderOnce();
-requestAnimationFrame(loop);
+lastAz=az;
+const walls=[0,1].map(s=>makeWall([v1,v2,v3],corner,s,W,H,rise));
+const [a,b]=[[1,0],[0,1]].map(([p,s])=>walls[s]);
+for(const wall of walls){
+const found=findOpenings(wall,segs,px,Hm);
+if(found.door&&(!door||found.door.score>door.score)) door=found.door;
+if(found.win&&(!win||found.win.score>win.score)) win=found.win;
 }
+const p0=a.back(0,Hm);
+floor=p0[1]<H&&p0[1]>corner.y;
+ctx.lineWidth=3;
+for(const w of [a,b]){
+ctx.strokeStyle='#ff0'; path([[corner.x,corner.y],w.back(3,0)]); ctx.stroke();
+ctx.strokeStyle='#2f6'; path([w.back(0,Hm),w.back(2,Hm)]); ctx.stroke();
+}
+ctx.strokeStyle='#ff0'; path([[corner.x,corner.y],p0]); ctx.stroke();
+}
+}
+if(door){draw(door,'#f80','дверь?'); seen.door=true;}
+if(win){draw(win,'#0ff','окно?'); seen.win=true;}
+if(floor) seen.floor=true;
+let hint;
+if(!corner) hint='Наведите на угол у потолка';
+else if(!seen.floor) hint='Немного опустите камеру';
+else if(seen.door&&seen.win) hint='Дверь и окно найдены';
+else if(maxH-minH>=300) hint='Осмотр закончен';
+else hint=(minH>-150?'Поверните немного влево':'Поверните вправо')+', ищу '+(seen.door?'окно':'дверь');
+$('hint').textContent=hint;
+$('info').innerHTML=describe(door,'Дверь')+describe(win,'Окно')+
+`Уже найдено: ${seen.door?'дверь ':''}${seen.win?'окно ':''}${seen.floor?'пол':''}<br>Поворот ${Math.round(heading)}°, отрезков ${segs.length}, ${Math.round(performance.now()-t0)} мс`;
 }
 </script>
-</body>
-</html>
