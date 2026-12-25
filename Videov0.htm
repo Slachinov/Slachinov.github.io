@@ -3,256 +3,73 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>S-Bits: Длинные прямые линии</title>
+<title>S-Bits: Параллелепипед (опциональные грани)</title>
 <style>
 body { font-family: system-ui, sans-serif; margin: 10px; background: #121212; color: #eee; text-align: center; }
-.controls { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-bottom: 8px; }
-button, label.btn { padding: 9px 12px; background: #1a73e8; color: #fff; border: none; border-radius: 6px; font-size: 13px; cursor: pointer; }
+.controls { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-bottom: 6px; }
+button, label.btn { padding: 8px 11px; background: #1a73e8; color: #fff; border: none; border-radius: 6px; font-size: 13px; cursor: pointer; }
 button.sec { background: #333; }
 button.active { background: #00897b; }
 input[type="file"] { display: none; }
-canvas { width: 100%; max-width: 640px; border: 1px solid #444; border-radius: 6px; background: #000; }
-.sliders { display: flex; flex-wrap: wrap; gap: 14px; justify-content: center; margin: 8px 0; font-size: 13px; }
+canvas { width: 100%; max-width: 640px; border: 1px solid #444; border-radius: 6px; background: #000; touch-action: none; }
+.hint { font-size: 12px; color: #9ca3af; margin: 6px 0; }
 .stats { font-family: monospace; font-size: 12px; color: #8ab4f8; margin-top: 6px; }
 </style>
 </head>
 <body>
 
-<h3>Длинные прямые линии (T-bits: line)</h3>
+<h3>Сценарий 1: Параллелепипед (без лишних граней)</h3>
 <div class="controls">
-<label class="btn">📁 Видео / Фото <input type="file" id="fileInput" accept="video/*,image/*"></label>
+<label class="btn">📁 Фото <input type="file" id="fileInput" accept="image/*"></label>
 <button onclick="startCamera()">📷 Камера</button>
-<button class="sec" id="pauseBtn" onclick="togglePause()">⏸️ Пауза</button>
-<button class="sec active" id="bgBtn" onclick="toggleBg()">🖼️ Кадр</button>
+<button class="sec active" id="autoBoxBtn" onclick="toggleAutoBox()">🤖 Авто-коробка</button>
+<button class="sec" onclick="resetScene()">🔄 Сброс</button>
 </div>
-
-<div class="sliders">
-<label>Градиент: <span id="magVal">55</span>
-<input type="range" id="magSlider" min="20" max="150" value="55" oninput="magVal.textContent=this.value">
-</label>
-<label>Мин. длина: <span id="lenVal">36</span>
-<input type="range" id="lenSlider" min="12" max="120" value="36" oninput="lenVal.textContent=this.value">
-</label>
+<div class="controls">
+<button class="sec active" id="ceilBtn" onclick="toggleFace('ceiling')">Потолок</button>
+<button class="sec active" id="wallsBtn" onclick="toggleFace('walls')">Стены</button>
+<button class="sec" id="floorBtn" onclick="toggleFace('floor')">Пол</button>
+<button class="sec" onclick="addOpening('window')">🪟 +Окно</button>
+<button class="sec" onclick="addOpening('door')">🚪 +Дверь</button>
 </div>
+<div class="hint">Тяните жёлтые углы или добавленные проёмы. Двойной тап по проёму — удалить. Тап по кадру — проверка объёма.</div>
 
-<video id="vid" playsinline muted loop style="display:none;"></video>
+<video id="vid" playsinline muted style="display:none;"></video>
 <canvas id="out" width="480" height="640"></canvas>
-<div class="stats" id="stats">Загрузите фото, видео или включите камеру</div>
+<div class="stats" id="stats">Загрузите фото или включите камеру</div>
 
 <script>
-const out = document.getElementById("out");
-const ctx = out.getContext("2d");
+const out = document.getElementById("out"), ctx = out.getContext("2d");
 const vid = document.getElementById("vid");
-
-const GW = 160, GH = 213; // пропорция близка к портретному кадру комнаты
+const GW = 80, GH = 106;
 const off = document.createElement("canvas");
 off.width = GW; off.height = GH;
 const octx = off.getContext("2d", { willReadFrequently: true });
 
-let sourceImg = null;
-let mode = "none"; // "image" | "video"
-let paused = false;
-let showBg = true;
+let sourceImg = null, mode = "none";
+let autoBox = true;
+let dragTarget = null;
+let testPt = null; // { x, y, inside } для проверки принадлежности объёму
+let lastTapTime = 0, lastTapOp = -1;
 
-fileInput.onchange = e => {
-const file = e.target.files[0];
-if (!file) return;
-const url = URL.createObjectURL(file);
-if (file.type.startsWith("image/")) {
-vid.pause(); vid.srcObject = null;
-const img = new Image();
-img.onload = () => {
-sourceImg = img;
-mode = "image";
-fitCanvas(img.naturalWidth, img.naturalHeight);
-renderOnce();
-};
-img.src = url;
-} else {
-sourceImg = null;
-vid.srcObject = null;
-vid.src = url;
-vid.onloadedmetadata = () => fitCanvas(vid.videoWidth, vid.videoHeight);
-vid.play();
-mode = "video";
-requestAnimationFrame(loop);
-}
+// Опциональные грани: пол выключен по умолчанию
+const facesEnabled = { ceiling: true, walls: true, floor: false };
+
+let box = {
+tl: { x: 0.08, y: 0.18 },
+tr: { x: 0.92, y: 0.22 },
+bl: { x: 0.08, y: 0.88 },
+br: { x: 0.92, y: 0.88 },
+depth: 0.34,
+vpX: 0.38,
+vpY: 0.42
 };
 
-async function startCamera() {
-try {
-sourceImg = null;
-vid.src = "";
-vid.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
-vid.onloadedmetadata = () => fitCanvas(vid.videoWidth, vid.videoHeight);
-await vid.play();
-mode = "video";
-requestAnimationFrame(loop);
-} catch (err) {
-alert("Ошибка камеры: " + err.message);
-}
-}
+// По умолчанию ни окон, ни дверей нет
+let openings = [];
 
-function fitCanvas(w, h) {
-if (!w || !h) return;
-const targetW = 480;
-out.width = targetW;
-out.height = Math.round(targetW * (h / w));
-}
-
-function togglePause() {
-paused = !paused;
-if (mode === "video") paused ? vid.pause() : vid.play();
-pauseBtn.textContent = paused ? "▶️ Пуск" : "⏸️ Пауза";
-if (!paused && mode === "image") renderOnce();
-}
-
-function toggleBg() {
-showBg = !showBg;
-bgBtn.classList.toggle("active", showBg);
-if (mode === "image") renderOnce();
-}
-
-function angleDiffDeg(a, b) {
-let d = Math.abs(a - b) % 180;
-return d > 90 ? 180 - d : d;
-}
-
-function extractLongLines(gray, w, h, magThresh, minLen) {
-const mag = new Float32Array(w * h);
-const dir = new Float32Array(w * h); // направление самого края (перпендикулярно градиенту), 0..180
-
-for (let y = 1; y < h - 1; y++) {
-for (let x = 1; x < w - 1; x++) {
-const i = y * w + x;
-const gx =
--gray[i - w - 1] + gray[i - w + 1] -
-2 * gray[i - 1] + 2 * gray[i + 1] -
-gray[i + w - 1] + gray[i + w + 1];
-const gy =
--gray[i - w - 1] - 2 * gray[i - w] - gray[i - w + 1] +
-gray[i + w - 1] + 2 * gray[i + w] + gray[i + w + 1];
-const m = Math.hypot(gx, gy);
-mag[i] = m;
-// Градиент перпендикулярен линии -> поворачиваем на 90°
-dir[i] = (((Math.atan2(gy, gx) * 180) / Math.PI) + 90 + 360) % 180;
-}
-}
-
-// Подавление немаксимумов вдоль градиента (тонкие края)
-const edges = new Uint8Array(w * h);
-for (let y = 1; y < h - 1; y++) {
-for (let x = 1; x < w - 1; x++) {
-const i = y * w + x;
-const m = mag[i];
-if (m < magThresh) continue;
-const edgeRad = (dir[i] * Math.PI) / 180;
-const nx = Math.round(-Math.sin(edgeRad));
-const ny = Math.round(Math.cos(edgeRad));
-const m1 = mag[(y + ny) * w + (x + nx)] || 0;
-const m2 = mag[(y - ny) * w + (x - nx)] || 0;
-if (m >= m1 && m >= m2) edges[i] = 1;
-}
-}
-
-// Трассировка отрезков вдоль направления края
-const used = new Uint8Array(w * h);
-const lines = [];
-
-for (let y = 1; y < h - 1; y++) {
-for (let x = 1; x < w - 1; x++) {
-const i = y * w + x;
-if (!edges[i] || used[i]) continue;
-
-const baseAngle = dir[i];
-const rad = (baseAngle * Math.PI) / 180;
-const dx = Math.cos(rad);
-const dy = Math.sin(rad);
-
-// Идём вперёд и назад с небольшим допуском по шагу
-const walk = (sign) => {
-let px = x, py = y, steps = 0, gaps = 0, endX = x, endY = y;
-while (gaps <= 2 && steps < Math.max(w, h)) {
-px += dx * sign;
-py += dy * sign;
-const ix = Math.round(px), iy = Math.round(py);
-if (ix < 1 || ix >= w - 1 || iy < 1 || iy >= h - 1) break;
-const idx = iy * w + ix;
-if (edges[idx] && angleDiffDeg(dir[idx], baseAngle) <= 14) {
-used[idx] = 1;
-endX = ix; endY = iy;
-gaps = 0;
-} else {
-gaps++;
-}
-steps++;
-}
-return { x: endX, y: endY };
-};
-
-used[i] = 1;
-const p1 = walk(-1);
-const p2 = walk(1);
-const len = Math.hypot(p2.x - p1.x, p2.y - p1.y);
-
-if (len >= minLen) {
-lines.push({ x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, len, angle: baseAngle });
-}
-}
-}
-
-return lines;
-}
-
-function renderOnce() {
-const src = mode === "image" ? sourceImg : vid;
-if (!src) return;
-
-const t0 = performance.now();
-octx.drawImage(src, 0, 0, GW, GH);
-const data = octx.getImageData(0, 0, GW, GH).data;
-const gray = new Float32Array(GW * GH);
-
-for (let i = 0; i < GW * GH; i++) {
-gray[i] = 0.3 * data[i * 4] + 0.59 * data[i * 4 + 1] + 0.11 * data[i * 4 + 2];
-}
-
-const magThresh = +magSlider.value;
-const minLen = +lenSlider.value;
-const lines = extractLongLines(gray, GW, GH, magThresh, minLen);
-
-if (showBg) {
-ctx.drawImage(src, 0, 0, out.width, out.height);
-} else {
-ctx.fillStyle = "#000";
-ctx.fillRect(0, 0, out.width, out.height);
-}
-
-const sx = out.width / GW;
-const sy = out.height / GH;
-
-ctx.lineWidth = 2;
-for (const l of lines) {
-// Горизонтали — жёлтые, вертикали — бирюзовые, диагонали — оранжевые
-const isH = angleDiffDeg(l.angle, 0) < 15;
-const isV = angleDiffDeg(l.angle, 90) < 15;
-ctx.strokeStyle = isH ? "#facc15" : isV ? "#22d3ee" : "#fb923c";
-
-ctx.beginPath();
-ctx.moveTo(l.x1 * sx, l.y1 * sy);
-ctx.lineTo(l.x2 * sx, l.y2 * sy);
-ctx.stroke();
-}
-
-stats.textContent = `Линий: ${lines.length} | ${(performance.now() - t0).toFixed(1)} мс`;
-}
-
-function loop() {
-if (!paused && mode === "video" && !vid.paused && !vid.ended) {
-renderOnce();
-}
-if (mode === "video") requestAnimationFrame(loop);
-}
-</script>
-</body>
-</html>
+function toggleFace(name) {
+facesEnabled[name] = !facesEnabled[name];
+document.getElementById(name === "ceiling" ? "ceilBtn" : name === "walls" ? "wallsBtn" : "floorBtn")
+.classList.toggle("active", facesEnabled[name]);
+if (mode
