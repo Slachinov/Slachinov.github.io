@@ -2,255 +2,146 @@
 <html lang="ru">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>S-Bits: Ровная граница потолка</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Разметка комнаты по фото</title>
 <style>
-body { font-family: system-ui, sans-serif; margin: 10px; background: #121212; color: #eee; text-align: center; }
-.controls { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-bottom: 8px; }
-button, label.btn { padding: 9px 12px; background: #1a73e8; color: #fff; border: none; border-radius: 6px; font-size: 13px; cursor: pointer; }
-button.sec { background: #333; }
-button.active { background: #00897b; }
-input[type="file"] { display: none; }
-canvas { width: 100%; max-width: 640px; border: 1px solid #444; border-radius: 6px; background: #000; }
-.sliders { display: flex; flex-wrap: wrap; gap: 14px; justify-content: center; margin: 8px 0; font-size: 13px; }
-.stats { font-family: monospace; font-size: 12px; color: #8ab4f8; margin-top: 6px; }
+:root { color-scheme: light dark; --bg:#f2f4f5; --fg:#182024; --btn:#dde3e6; --acc:#0b6e69; }
+@media (prefers-color-scheme: dark) { :root { --bg:#151a1d; --fg:#e8eef0; --btn:#2b3438; --acc:#2a9d94; } }
+body { font-family: system-ui, sans-serif; margin: 0 auto; padding: 10px; max-width: 640px; background: var(--bg); color: var(--fg); }
+.row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+label.btn, button, select { padding: 10px 12px; border: 0; border-radius: 6px; font-size: 15px; background: var(--btn); color: var(--fg); }
+label.btn { background: var(--acc); color: #fff; }
+input[type=file] { position: absolute; opacity: 0; width: 1px; height: 1px; }
+button[aria-pressed=true] { box-shadow: inset 0 -5px 0 var(--c); }
+button[aria-pressed=false] { opacity: .5; }
+canvas { width: 100%; border-radius: 6px; }
+#status { min-height: 1.4em; margin: 6px 0; }
 </style>
 </head>
 <body>
-
-<h3>Сценарий 1: Ровный потолок (прямая + инерция)</h3>
-<div class="controls">
-<label class="btn">📁 Фото <input type="file" id="fileInput" accept="image/*"></label>
-<button onclick="startCamera()">📷 Камера</button>
-<button class="sec active" id="fillBtn" onclick="toggleFill()">🎨 Заливка</button>
-<button class="sec" onclick="resetLine()">🔄 Сброс линии</button>
+<div class="row">
+<label class="btn">Выбрать фото<input type="file" id="pick" accept="image/*"></label>
+<label class="btn">Снять камерой<input type="file" id="shoot" accept="image/*" capture="environment"></label>
+<select id="model" aria-label="Модель">
+<option value="b0">Быстрая модель</option>
+<option value="b2">Точная (около 110 МБ)</option>
+</select>
 </div>
+<div class="row" id="layers"></div>
+<div id="status" role="status">Выберите фото комнаты</div>
+<canvas id="out" width="1" height="1"></canvas>
 
-<div class="sliders">
-<label>Допуск цвета: <span id="tolVal">28</span>
-<input type="range" id="tolSlider" min="10" max="80" value="28" oninput="tolVal.textContent=this.value; if(mode==='image') renderOnce();">
-</label>
-<label>Плавность: <span id="smoothVal">0.85</span>
-<input type="range" id="smoothSlider" min="0.50" max="0.96" step="0.01" value="0.85" oninput="smoothVal.textContent=this.value">
-</label>
-</div>
+<script type="module">
+import { pipeline } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.2";
 
-<video id="vid" playsinline muted style="display:none;"></video>
-<canvas id="out" width="480" height="640"></canvas>
-<div class="stats" id="stats">Загрузите фото или включите камеру</div>
-
-<script>
-const out = document.getElementById("out"), ctx = out.getContext("2d");
-const vid = document.getElementById("vid");
-const GW = 80, GH = 106;
-const off = document.createElement("canvas");
-off.width = GW; off.height = GH;
-const octx = off.getContext("2d", { willReadFrequently: true });
-
-let sourceImg = null, mode = "none", showFill = true;
-let prevLine = null; // { k, b } для инерции по кадрам
-
-function resetLine() {
-prevLine = null;
-if (mode === "image") renderOnce();
-}
-
-fileInput.onchange = e => {
-const file = e.target.files[0];
-if (!file) return;
-const url = URL.createObjectURL(file);
-vid.pause();
-if (vid.srcObject) {
-vid.srcObject.getTracks().forEach(t => t.stop());
-vid.srcObject = null;
-}
-const img = new Image();
-img.onload = () => {
-sourceImg = img;
-mode = "image";
-prevLine = null;
-fitCanvas(img.naturalWidth, img.naturalHeight);
-renderOnce();
-};
-img.src = url;
+const CLASSES = {
+ceiling: { name: "Потолок", rgb: [250, 204, 21] },
+wall: { name: "Стены", rgb: [56, 132, 248] },
+floor: { name: "Пол", rgb: [52, 190, 110] },
+windowpane: { name: "Окно", rgb: [236, 72, 153] },
+door: { name: "Дверь", rgb: [249, 115, 22] },
+curtain: { name: "Шторы", rgb: [167, 112, 250] }
 };
 
-async function startCamera() {
+const $ = id => document.getElementById(id);
+const out = $("out"), ctx = out.getContext("2d", { willReadFrequently: true });
+const photo = document.createElement("canvas");
+const models = {};
+let found = [], enabled = {}, busy = false;
+
+async function getModel(size) {
+if (!models[size]) {
+models[size] = await pipeline("image-segmentation",
+`Xenova/segformer-${size}-finetuned-ade-512-512`, {
+dtype: "fp32",
+progress_callback: p => {
+if (p.status === "progress") $("status").textContent = `Загрузка модели: ${Math.round(p.progress)}%`;
+}
+});
+}
+return models[size];
+}
+
+async function loadPhoto(file) {
+const img = await createImageBitmap(file, { imageOrientation: "from-image" });
+const k = Math.min(1, 800 / Math.max(img.width, img.height));
+photo.width = out.width = Math.round(img.width * k);
+photo.height = out.height = Math.round(img.height * k);
+photo.getContext("2d").drawImage(img, 0, 0, photo.width, photo.height);
+img.close();
+}
+
+async function analyze() {
+if (busy || !photo.width) return;
+busy = true;
+found = [];
+$("layers").textContent = "";
+draw();
 try {
-sourceImg = null;
-prevLine = null;
-if (vid.srcObject) vid.srcObject.getTracks().forEach(t => t.stop());
-vid.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
-vid.onloadedmetadata = () => {
-fitCanvas(vid.videoWidth, vid.videoHeight);
-vid.play();
-mode = "video";
-requestAnimationFrame(loop);
+const model = await getModel($("model").value);
+$("status").textContent = "Распознаю, подождите…";
+const result = await model(photo.toDataURL("image/jpeg", 0.92));
+found = result.filter(r => CLASSES[r.label]);
+makeButtons();
+draw();
+$("status").textContent = found.length ? "Готово. Кнопки включают и выключают слои" : "Стены, пол и проёмы не найдены";
+} catch (e) {
+$("status").textContent = "Ошибка: " + e.message;
+}
+busy = false;
+}
+
+function makeButtons() {
+$("layers").textContent = "";
+enabled = {};
+for (const r of found) {
+const c = CLASSES[r.label];
+let n = 0;
+for (const v of r.mask.data) if (v > 127) n++;
+enabled[r.label] = true;
+const b = document.createElement("button");
+b.textContent = `${c.name} ${Math.round(100 * n / r.mask.data.length)}%`;
+b.style.setProperty("--c", `rgb(${c.rgb})`);
+b.setAttribute("aria-pressed", "true");
+b.onclick = () => {
+enabled[r.label] = !enabled[r.label];
+b.setAttribute("aria-pressed", enabled[r.label]);
+draw();
 };
-} catch (err) {
-alert("Ошибка камеры: " + err.message);
+$("layers").append(b);
 }
 }
 
-function fitCanvas(w, h) {
-if (!w || !h) return;
-out.width = 480;
-out.height = Math.round(480 * (h / w));
+function draw() {
+ctx.drawImage(photo, 0, 0);
+const W = out.width, H = out.height;
+const frame = ctx.getImageData(0, 0, W, H), px = frame.data;
+for (const r of found) {
+if (!enabled[r.label]) continue;
+const m = r.mask.data, mw = r.mask.width, rgb = CLASSES[r.label].rgb;
+for (let i = 0; i < m.length; i++) {
+if (m[i] <= 127) continue;
+const x = i % mw, y = (i / mw) | 0, j = i * 4;
+const edge = x < 2 || y < 2 || x >= mw - 2 || i + 2 * mw >= m.length ||
+m[i - 2] <= 127 || m[i + 2] <= 127 || m[i - 2 * mw] <= 127 || m[i + 2 * mw] <= 127;
+const a = edge ? 1 : 0.4;
+for (let k = 0; k < 3; k++) px[j + k] = px[j + k] * (1 - a) + rgb[k] * a;
+}
+}
+ctx.putImageData(frame, 0, 0);
 }
 
-function toggleFill() {
-showFill = !showFill;
-fillBtn.classList.toggle("active", showFill);
-if (mode === "image") renderOnce();
-}
-
-function median(arr) {
-const s = arr.slice().sort((a, b) => a - b);
-return s[s.length >> 1] || 0;
-}
-
-// Медианная прямая y = k * x + b (устойчива к провалам в дверной проём и углам)
-function fitRobustLine(ys) {
-const pts = [];
-for (let x = 0; x < ys.length; x++) {
-if (ys[x] != null) pts.push({ x, y: ys[x] });
-}
-if (pts.length < 4) return { k: 0, b: ys[0] ?? 16 };
-
-// Грубый наклон по левой и правой трети через медиану
-const third = Math.max(1, Math.floor(pts.length / 3));
-const leftY = median(pts.slice(0, third).map(p => p.y));
-const rightY = median(pts.slice(-third).map(p => p.y));
-const leftX = pts[0].x;
-const rightX = pts[pts.length - 1].x;
-let k = (rightY - leftY) / Math.max(1, rightX - leftX);
-k = Math.max(-0.45, Math.min(0.45, k)); // защита от дикого наклона
-
-// Смещение b по медиане остатков (y - k * x)
-const residuals = pts.map(p => p.y - k * p.x);
-let b = median(residuals);
-
-// Отсекаем явные выбросы (провалы в проём/шкаф) и уточняем k по оставшимся точкам
-const inliers = pts.filter(p => Math.abs(p.y - (k * p.x + b)) < 12);
-if (inliers.length >= 4) {
-let sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
-for (const p of inliers) {
-sumX += p.x; sumY += p.y; sumXY += p.x * p.y; sumXX += p.x * p.x;
-}
-const n = inliers.length;
-const denom = n * sumXX - sumX * sumX;
-if (Math.abs(denom) > 1e-3) {
-k = Math.max(-0.45, Math.min(0.45, (n * sumXY - sumX * sumY) / denom));
-b = median(inliers.map(p => p.y - k * p.x));
-}
-}
-return { k, b };
-}
-
-function findStraightCeiling(data, w, h, tol, alpha) {
-const topRows = Math.max(3, Math.floor(h * 0.07));
-const rs = [], gs = [], bs = [];
-
-for (let y = 0; y < topRows; y++) {
-for (let x = 0; x < w; x++) {
-const i = (y * w + x) * 4;
-rs.push(data[i]); gs.push(data[i + 1]); bs.push(data[i + 2]);
-}
-}
-const refR = median(rs), refG = median(gs), refB = median(bs);
-
-const rawY = new Array(w).fill(null);
-const maxScanY = Math.floor(h * 0.55);
-
-for (let x = 0; x < w; x++) {
-let missStreak = 0;
-let lastGood = topRows;
-for (let y = topRows; y < maxScanY; y++) {
-const i = (y * w + x) * 4;
-const d = Math.hypot(data[i] - refR, data[i + 1] - refG, data[i + 2] - refB);
-if (d > tol) {
-missStreak++;
-if (missStreak >= 3) {
-rawY[x] = y - 2;
-break;
-}
-} else {
-missStreak = 0;
-lastGood = y;
-}
-}
-if (rawY[x] == null) rawY[x] = lastGood;
-}
-
-let line = fitRobustLine(rawY);
-
-if (prevLine && mode === "video") {
-const dk = line.k - prevLine.k;
-const db = line.b - prevLine.b;
-// Ограничиваем мгновенный скачок линии между кадрами
-const clampedK = prevLine.k + Math.max(-0.04, Math.min(0.04, dk));
-const clampedB = prevLine.b + Math.max(-6, Math.min(6, db));
-line = {
-k: prevLine.k * alpha + clampedK * (1 - alpha),
-b: prevLine.b * alpha + clampedB * (1 - alpha)
+for (const input of [$("pick"), $("shoot")]) {
+input.onchange = async () => {
+const file = input.files[0];
+input.value = "";
+if (!file || busy) return;
+try { await loadPhoto(file); }
+catch (e) { $("status").textContent = "Не удалось открыть фото: " + e.message; return; }
+analyze();
 };
 }
-prevLine = line;
-
-const yLeft = Math.max(4, Math.min(h * 0.7, line.b));
-const yRight = Math.max(4, Math.min(h * 0.7, line.k * (w - 1) + line.b));
-return { yLeft, yRight, k: line.k };
-}
-
-function renderOnce() {
-const src = mode === "image" ? sourceImg : vid;
-if (!src) return;
-const t0 = performance.now();
-
-octx.drawImage(src, 0, 0, GW, GH);
-const data = octx.getImageData(0, 0, GW, GH).data;
-const tol = +tolSlider.value;
-const alpha = +smoothSlider.value;
-
-const { yLeft, yRight, k } = findStraightCeiling(data, GW, GH, tol, alpha);
-
-ctx.drawImage(src, 0, 0, out.width, out.height);
-const sy = out.height / GH;
-const py1 = yLeft * sy;
-const py2 = yRight * sy;
-
-if (showFill) {
-ctx.fillStyle = "rgba(34, 211, 238, 0.25)";
-ctx.beginPath();
-ctx.moveTo(0, 0);
-ctx.lineTo(out.width, 0);
-ctx.lineTo(out.width, py2);
-ctx.lineTo(0, py1);
-ctx.closePath();
-ctx.fill();
-}
-
-ctx.strokeStyle = "#facc15";
-ctx.lineWidth = 3;
-ctx.beginPath();
-ctx.moveTo(0, py1);
-ctx.lineTo(out.width, py2);
-ctx.stroke();
-
-ctx.fillStyle = "#facc15";
-ctx.font = "bold 16px system-ui";
-ctx.fillText("ПОТОЛОК", 14, 26);
-
-const pct = Math.round(((yLeft + yRight) / 2 / GH) * 100);
-stats.textContent = `Потолок: ~${pct}% | наклон: ${k.toFixed(2)} | ${(performance.now() - t0).toFixed(1)} мс`;
-}
-
-function loop() {
-if (mode === "video" && !vid.paused && !vid.ended) {
-renderOnce();
-requestAnimationFrame(loop);
-}
-}
+$("model").onchange = analyze;
 </script>
 </body>
 </html>
