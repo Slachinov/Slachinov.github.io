@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>S-Bits v5: Фильтр тряски и пути</title>
+<title>S-Bits: Ровная граница потолка</title>
 <style>
 body { font-family: system-ui, sans-serif; margin: 10px; background: #121212; color: #eee; text-align: center; }
 .controls { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-bottom: 8px; }
@@ -11,207 +11,246 @@ button, label.btn { padding: 9px 12px; background: #1a73e8; color: #fff; border:
 button.sec { background: #333; }
 button.active { background: #00897b; }
 input[type="file"] { display: none; }
-.counters { display: flex; justify-content: center; gap: 18px; margin: 8px auto; padding: 8px; background: #1e1e1e; border-radius: 8px; max-width: 400px; font-weight: bold; }
 canvas { width: 100%; max-width: 640px; border: 1px solid #444; border-radius: 6px; background: #000; }
-.stats { font-family: monospace; font-size: 13px; color: #8ab4f8; margin-top: 6px; }
+.sliders { display: flex; flex-wrap: wrap; gap: 14px; justify-content: center; margin: 8px 0; font-size: 13px; }
+.stats { font-family: monospace; font-size: 12px; color: #8ab4f8; margin-top: 6px; }
 </style>
 </head>
 <body>
 
-<h3>S-Bits v5: Анти-тряска и путь</h3>
+<h3>Сценарий 1: Ровный потолок (прямая + инерция)</h3>
 <div class="controls">
-<label class="btn">📁 Видео <input type="file" id="fileInput" accept="video/*"></label>
+<label class="btn">📁 Фото <input type="file" id="fileInput" accept="image/*"></label>
 <button onclick="startCamera()">📷 Камера</button>
-<button class="sec" id="pauseBtn" onclick="togglePause()">⏸️ Пауза</button>
-<button class="sec" id="maskBtn" onclick="toggleMask()">👁️ Маска</button>
-<button class="sec" onclick="resetAll()">🔄 Сброс</button>
+<button class="sec active" id="fillBtn" onclick="toggleFill()">🎨 Заливка</button>
+<button class="sec" onclick="resetLine()">🔄 Сброс линии</button>
 </div>
 
-<div class="counters">
-<span style="color:#00e676">🚗 Авто: <span id="carCount">0</span></span>
-<span style="color:#29b6f6">🚶 Люди: <span id="pedCount">0</span></span>
+<div class="sliders">
+<label>Допуск цвета: <span id="tolVal">28</span>
+<input type="range" id="tolSlider" min="10" max="80" value="28" oninput="tolVal.textContent=this.value; if(mode==='image') renderOnce();">
+</label>
+<label>Плавность: <span id="smoothVal">0.85</span>
+<input type="range" id="smoothSlider" min="0.50" max="0.96" step="0.01" value="0.85" oninput="smoothVal.textContent=this.value">
+</label>
 </div>
 
-<div style="margin:6px; font-size:13px;">
-Порог: <span id="thVal">28</span>
-<input type="range" id="thresh" min="10" max="75" value="28" oninput="thVal.textContent=this.value">
-</div>
-
-<video id="vid" playsinline muted loop style="display:none;"></video>
-<canvas id="out" width="480" height="360"></canvas>
-<div class="stats" id="stats">Загрузите видео или включите камеру</div>
+<video id="vid" playsinline muted style="display:none;"></video>
+<canvas id="out" width="480" height="640"></canvas>
+<div class="stats" id="stats">Загрузите фото или включите камеру</div>
 
 <script>
 const out = document.getElementById("out"), ctx = out.getContext("2d");
-const GW = 80, GH = 60, off = document.createElement("canvas");
+const vid = document.getElementById("vid");
+const GW = 80, GH = 106;
+const off = document.createElement("canvas");
 off.width = GW; off.height = GH;
 const octx = off.getContext("2d", { willReadFrequently: true });
 
-let bg = null, tracks = [], nextId = 1, running = false, paused = false, showMask = false;
-let totalCars = 0, totalPeds = 0;
+let sourceImg = null, mode = "none", showFill = true;
+let prevLine = null; // { k, b } для инерции по кадрам
 
-function resetAll() {
-bg = null; tracks = []; nextId = 1; totalCars = 0; totalPeds = 0;
-carCount.textContent = 0; pedCount.textContent = 0;
+function resetLine() {
+prevLine = null;
+if (mode === "image") renderOnce();
 }
 
 fileInput.onchange = e => {
-if (!e.target.files[0]) return;
-vid.srcObject = null; vid.src = URL.createObjectURL(e.target.files[0]);
-vid.play(); resetAll();
-if (!running) { running = true; requestAnimationFrame(loop); }
+const file = e.target.files[0];
+if (!file) return;
+const url = URL.createObjectURL(file);
+vid.pause();
+if (vid.srcObject) {
+vid.srcObject.getTracks().forEach(t => t.stop());
+vid.srcObject = null;
+}
+const img = new Image();
+img.onload = () => {
+sourceImg = img;
+mode = "image";
+prevLine = null;
+fitCanvas(img.naturalWidth, img.naturalHeight);
+renderOnce();
+};
+img.src = url;
 };
 
 async function startCamera() {
 try {
-vid.src = "";
+sourceImg = null;
+prevLine = null;
+if (vid.srcObject) vid.srcObject.getTracks().forEach(t => t.stop());
 vid.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
-vid.play(); resetAll();
-if (!running) { running = true; requestAnimationFrame(loop); }
-} catch (err) { alert("Ошибка камеры: " + err.message); }
-}
-
-function togglePause() {
-paused = !paused; paused ? vid.pause() : vid.play();
-pauseBtn.textContent = paused ? "▶️ Пуск" : "⏸️ Пауза";
-}
-
-function toggleMask() {
-showMask = !showMask; maskBtn.classList.toggle("active", showMask);
-}
-
-function processFrame() {
-const t0 = performance.now();
-octx.drawImage(vid, 0, 0, GW, GH);
-const img = octx.getImageData(0, 0, GW, GH).data;
-const gray = new Float32Array(GW * GH);
-
-// Нормализация яркости кадра (убирает скачки автоэкспозиции камеры!)
-let sum = 0;
-for (let i = 0; i < GW * GH; i++) {
-const v = 0.3 * img[i*4] + 0.59 * img[i*4+1] + 0.11 * img[i*4+2];
-gray[i] = v; sum += v;
-}
-const mean = sum / (GW * GH);
-for (let i = 0; i < GW * GH; i++) gray[i] -= mean;
-
-if (!bg) { bg = new Float32Array(gray); return; }
-
-const th = +thresh.value, mask = new Uint8Array(GW * GH);
-let active = 0;
-for (let i = 0; i < GW * GH; i++) {
-if (Math.abs(gray[i] - bg[i]) > th) { mask[i] = 1; active++; bg[i] = 0.99 * bg[i] + 0.01 * gray[i]; }
-else bg[i] = 0.92 * bg[i] + 0.08 * gray[i];
-}
-
-// Поиск силуэтов
-const vis = new Uint8Array(GW * GH), blobs = [];
-for (let y = 0; y < GH; y++) {
-for (let x = 0; x < GW; x++) {
-const idx = y * GW + x;
-if (mask[idx] && !vis[idx]) {
-const q = [idx]; vis[idx] = 1;
-let minX = x, maxX = x, minY = y, maxY = y, area = 0;
-while (q.length) {
-const c = q.pop(), cx = c % GW, cy = (c / GW) | 0;
-area++;
-if (cx < minX) minX = cx; if (cx > maxX) maxX = cx;
-if (cy < minY) minY = cy; if (cy > maxY) maxY = cy;
-for (let dy = -1; dy <= 1; dy++) {
-for (let dx = -1; dx <= 1; dx++) {
-const nx = cx + dx, ny = cy + dy, ni = ny * GW + nx;
-if (nx >= 0 && nx < GW && ny >= 0 && ny < GH && mask[ni] && !vis[ni]) { vis[ni] = 1; q.push(ni); }
-}
-}
-}
-const w = maxX - minX + 1, h = maxY - minY + 1;
-if (area >= 4 && (w >= 2 || h >= 2)) blobs.push({ minX, maxX, minY, maxY, w, h, area, cx: (minX+maxX)/2, cy: (minY+maxY)/2 });
-}
+vid.onloadedmetadata = () => {
+fitCanvas(vid.videoWidth, vid.videoHeight);
+vid.play();
+mode = "video";
+requestAnimationFrame(loop);
+};
+} catch (err) {
+alert("Ошибка камеры: " + err.message);
 }
 }
 
-// Анти-тряска: если камера двигается в руках (>75% кадра или >10 пятен сразу), переучиваем фон без подсчёта
-if (active > GW * GH * 0.75 || blobs.length > 10) {
-for (let i = 0; i < GW * GH; i++) bg[i] = 0.5 * bg[i] + 0.5 * gray[i];
-tracks = [];
-ctx.drawImage(vid, 0, 0, out.width, out.height);
-stats.textContent = "Стабилизация камеры (держите телефон неподвижно)...";
-return;
+function fitCanvas(w, h) {
+if (!w || !h) return;
+out.width = 480;
+out.height = Math.round(480 * (h / w));
 }
 
-// Обновление треков с запоминанием точки старта (startX, startY)
-const nextTracks = [], used = new Set();
-for (const b of blobs) {
-let best = null, bestD = Math.max(10, Math.max(b.w, b.h) * 0.5);
-for (const tr of tracks) {
-if (used.has(tr.id)) continue;
-const d = Math.hypot((tr.cx + tr.vx) - b.cx, (tr.cy + tr.vy) - b.cy);
-if (d < bestD) { bestD = d; best = tr; }
+function toggleFill() {
+showFill = !showFill;
+fillBtn.classList.toggle("active", showFill);
+if (mode === "image") renderOnce();
 }
-const ratio = b.w / b.h;
-if (best) {
-used.add(best.id);
-best.vx = 0.75 * best.vx + 0.25 * (b.cx - best.cx);
-best.vy = 0.75 * best.vy + 0.25 * (b.cy - best.cy);
-Object.assign(best, { cx: b.cx, cy: b.cy, minX: b.minX, minY: b.minY, w: b.w, h: b.h, lost: 0 });
-best.age++;
-const sp = Math.hypot(best.vx, best.vy);
-const travel = Math.hypot(best.cx - best.startX, best.cy - best.startY); // Пройденный путь!
 
-if ((ratio >= 1.1 && b.area >= 9) || (b.area >= 10 && sp > 0.45)) best.carScore += 2;
-else if (b.h >= b.w && sp <= 0.5) best.pedScore += 2;
-
-if (best.carScore >= 3) { best.label = "Авто"; best.color = "#00e676"; }
-else if (best.pedScore >= 3 && best.carScore < 2) { best.label = "Человек"; best.color = "#29b6f6"; }
-
-// Считаем ТОЛЬКО если объект реально проехал/прошёл минимум 12 клеток от старта!
-if (!best.counted && best.age >= 8 && travel >= 12) {
-if (best.label === "Авто") { carCount.textContent = ++totalCars; best.counted = true; }
-else if (best.label === "Человек") { pedCount.textContent = ++totalPeds; best.counted = true; }
+function median(arr) {
+const s = arr.slice().sort((a, b) => a - b);
+return s[s.length >> 1] || 0;
 }
-nextTracks.push(best);
+
+// Медианная прямая y = k * x + b (устойчива к провалам в дверной проём и углам)
+function fitRobustLine(ys) {
+const pts = [];
+for (let x = 0; x < ys.length; x++) {
+if (ys[x] != null) pts.push({ x, y: ys[x] });
+}
+if (pts.length < 4) return { k: 0, b: ys[0] ?? 16 };
+
+// Грубый наклон по левой и правой трети через медиану
+const third = Math.max(1, Math.floor(pts.length / 3));
+const leftY = median(pts.slice(0, third).map(p => p.y));
+const rightY = median(pts.slice(-third).map(p => p.y));
+const leftX = pts[0].x;
+const rightX = pts[pts.length - 1].x;
+let k = (rightY - leftY) / Math.max(1, rightX - leftX);
+k = Math.max(-0.45, Math.min(0.45, k)); // защита от дикого наклона
+
+// Смещение b по медиане остатков (y - k * x)
+const residuals = pts.map(p => p.y - k * p.x);
+let b = median(residuals);
+
+// Отсекаем явные выбросы (провалы в проём/шкаф) и уточняем k по оставшимся точкам
+const inliers = pts.filter(p => Math.abs(p.y - (k * p.x + b)) < 12);
+if (inliers.length >= 4) {
+let sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
+for (const p of inliers) {
+sumX += p.x; sumY += p.y; sumXY += p.x * p.y; sumXX += p.x * p.x;
+}
+const n = inliers.length;
+const denom = n * sumXX - sumX * sumX;
+if (Math.abs(denom) > 1e-3) {
+k = Math.max(-0.45, Math.min(0.45, (n * sumXY - sumX * sumY) / denom));
+b = median(inliers.map(p => p.y - k * p.x));
+}
+}
+return { k, b };
+}
+
+function findStraightCeiling(data, w, h, tol, alpha) {
+const topRows = Math.max(3, Math.floor(h * 0.07));
+const rs = [], gs = [], bs = [];
+
+for (let y = 0; y < topRows; y++) {
+for (let x = 0; x < w; x++) {
+const i = (y * w + x) * 4;
+rs.push(data[i]); gs.push(data[i + 1]); bs.push(data[i + 2]);
+}
+}
+const refR = median(rs), refG = median(gs), refB = median(bs);
+
+const rawY = new Array(w).fill(null);
+const maxScanY = Math.floor(h * 0.55);
+
+for (let x = 0; x < w; x++) {
+let missStreak = 0;
+let lastGood = topRows;
+for (let y = topRows; y < maxScanY; y++) {
+const i = (y * w + x) * 4;
+const d = Math.hypot(data[i] - refR, data[i + 1] - refG, data[i + 2] - refB);
+if (d > tol) {
+missStreak++;
+if (missStreak >= 3) {
+rawY[x] = y - 2;
+break;
+}
 } else {
-let label = "Объект", color = "#fbbc04", carScore = 0, pedScore = 0;
-if (ratio >= 1.15 && b.area >= 10) { label = "Авто"; color = "#00e676"; carScore = 3; }
-else if (b.h > b.w * 1.1 && b.h >= 3) { label = "Человек"; color = "#29b6f6"; pedScore = 2; }
-nextTracks.push({
-id: nextId++, startX: b.cx, startY: b.cy, cx: b.cx, cy: b.cy, vx: 0, vy: 0,
-minX: b.minX, minY: b.minY, w: b.w, h: b.h, label, color, carScore, pedScore, age: 1, lost: 0, counted: false
-});
+missStreak = 0;
+lastGood = y;
 }
+}
+if (rawY[x] == null) rawY[x] = lastGood;
 }
 
-for (const tr of tracks) {
-if (!used.has(tr.id) && tr.lost < 3 && tr.age >= 3) {
-tr.lost++; tr.cx += tr.vx; tr.cy += tr.vy; tr.minX += tr.vx; tr.minY += tr.vy;
-nextTracks.push(tr);
-}
-}
-tracks = nextTracks;
+let line = fitRobustLine(rawY);
 
-// Отрисовка
-const sx = out.width / GW, sy = out.height / GH;
-if (showMask) {
-ctx.fillStyle = "#000"; ctx.fillRect(0, 0, out.width, out.height); ctx.fillStyle = "#fff";
-for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) if (mask[y * GW + x]) ctx.fillRect(x * sx, y * sy, sx, sy);
-} else ctx.drawImage(vid, 0, 0, out.width, out.height);
+if (prevLine && mode === "video") {
+const dk = line.k - prevLine.k;
+const db = line.b - prevLine.b;
+// Ограничиваем мгновенный скачок линии между кадрами
+const clampedK = prevLine.k + Math.max(-0.04, Math.min(0.04, dk));
+const clampedB = prevLine.b + Math.max(-6, Math.min(6, db));
+line = {
+k: prevLine.k * alpha + clampedK * (1 - alpha),
+b: prevLine.b * alpha + clampedB * (1 - alpha)
+};
+}
+prevLine = line;
 
-for (const tr of tracks) {
-if (tr.age < 3) continue;
-const sp = Math.hypot(tr.vx, tr.vy), rx = tr.minX * sx, ry = tr.minY * sy;
-ctx.strokeStyle = tr.color; ctx.lineWidth = 2.5;
-ctx.strokeRect(rx, ry, tr.w * sx, tr.h * sy);
-ctx.fillStyle = tr.color; ctx.font = "bold 13px system-ui";
-ctx.fillText(`#${tr.id} ${tr.label}${tr.counted ? " ✓" : ""}`, rx, Math.max(15, ry - 4));
-if (sp > 0.15) {
-ctx.beginPath(); ctx.moveTo(tr.cx * sx, tr.cy * sy);
-ctx.lineTo((tr.cx + tr.vx * 6) * sx, (tr.cy + tr.vy * 6) * sy); ctx.stroke();
-}
-}
-stats.textContent = `Треков: ${tracks.filter(t => t.age >= 3).length} | ${(performance.now() - t0).toFixed(1)} мс`;
+const yLeft = Math.max(4, Math.min(h * 0.7, line.b));
+const yRight = Math.max(4, Math.min(h * 0.7, line.k * (w - 1) + line.b));
+return { yLeft, yRight, k: line.k };
 }
 
-function loop() { if (!paused && !vid.paused && !vid.ended) processFrame(); requestAnimationFrame(loop); }
+function renderOnce() {
+const src = mode === "image" ? sourceImg : vid;
+if (!src) return;
+const t0 = performance.now();
+
+octx.drawImage(src, 0, 0, GW, GH);
+const data = octx.getImageData(0, 0, GW, GH).data;
+const tol = +tolSlider.value;
+const alpha = +smoothSlider.value;
+
+const { yLeft, yRight, k } = findStraightCeiling(data, GW, GH, tol, alpha);
+
+ctx.drawImage(src, 0, 0, out.width, out.height);
+const sy = out.height / GH;
+const py1 = yLeft * sy;
+const py2 = yRight * sy;
+
+if (showFill) {
+ctx.fillStyle = "rgba(34, 211, 238, 0.25)";
+ctx.beginPath();
+ctx.moveTo(0, 0);
+ctx.lineTo(out.width, 0);
+ctx.lineTo(out.width, py2);
+ctx.lineTo(0, py1);
+ctx.closePath();
+ctx.fill();
+}
+
+ctx.strokeStyle = "#facc15";
+ctx.lineWidth = 3;
+ctx.beginPath();
+ctx.moveTo(0, py1);
+ctx.lineTo(out.width, py2);
+ctx.stroke();
+
+ctx.fillStyle = "#facc15";
+ctx.font = "bold 16px system-ui";
+ctx.fillText("ПОТОЛОК", 14, 26);
+
+const pct = Math.round(((yLeft + yRight) / 2 / GH) * 100);
+stats.textContent = `Потолок: ~${pct}% | наклон: ${k.toFixed(2)} | ${(performance.now() - t0).toFixed(1)} мс`;
+}
+
+function loop() {
+if (mode === "video" && !vid.paused && !vid.ended) {
+renderOnce();
+requestAnimationFrame(loop);
+}
+}
 </script>
 </body>
 </html>
