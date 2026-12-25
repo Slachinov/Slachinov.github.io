@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>S-Bits v4: Трекинг и счётчик</title>
+<title>S-Bits: Поиск потолка сверху вниз</title>
 <style>
 body { font-family: system-ui, sans-serif; margin: 10px; background: #121212; color: #eee; text-align: center; }
 .controls { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-bottom: 8px; }
@@ -11,201 +11,187 @@ button, label.btn { padding: 9px 12px; background: #1a73e8; color: #fff; border:
 button.sec { background: #333; }
 button.active { background: #00897b; }
 input[type="file"] { display: none; }
-.counters { display: flex; justify-content: center; gap: 18px; margin: 8px auto; padding: 8px; background: #1e1e1e; border-radius: 8px; max-width: 400px; font-weight: bold; }
 canvas { width: 100%; max-width: 640px; border: 1px solid #444; border-radius: 6px; background: #000; }
-.stats { font-family: monospace; font-size: 13px; color: #8ab4f8; margin-top: 6px; }
+.sliders { display: flex; flex-wrap: wrap; gap: 14px; justify-content: center; margin: 8px 0; font-size: 13px; }
+.stats { font-family: monospace; font-size: 12px; color: #8ab4f8; margin-top: 6px; }
 </style>
 </head>
 <body>
 
-<h3>S-Bits v4: Трекер и счётчик</h3>
+<h3>Сценарий 1: Ищем потолок (сверху вниз)</h3>
 <div class="controls">
-<label class="btn">📁 Видео <input type="file" id="fileInput" accept="video/*"></label>
+<label class="btn">📁 Фото / Видео <input type="file" id="fileInput" accept="image/*,video/*"></label>
 <button onclick="startCamera()">📷 Камера</button>
-<button class="sec" id="pauseBtn" onclick="togglePause()">⏸️ Пауза</button>
-<button class="sec" id="maskBtn" onclick="toggleMask()">👁️ Маска</button>
-<button class="sec" onclick="resetAll()">🔄 Сброс</button>
+<button class="sec active" id="fillBtn" onclick="toggleFill()">🎨 Заливка</button>
 </div>
 
-<div class="counters">
-<span style="color:#00e676">🚗 Авто: <span id="carCount">0</span></span>
-<span style="color:#29b6f6">🚶 Люди: <span id="pedCount">0</span></span>
-</div>
-
-<div style="margin:6px; font-size:13px;">
-Порог: <span id="thVal">30</span>
-<input type="range" id="thresh" min="10" max="75" value="30" oninput="thVal.textContent=this.value">
+<div class="sliders">
+<label>Чувствительность границы: <span id="tolVal">28</span>
+<input type="range" id="tolSlider" min="10" max="80" value="28" oninput="tolVal.textContent=this.value; if(mode==='image') renderOnce();">
+</label>
 </div>
 
 <video id="vid" playsinline muted loop style="display:none;"></video>
-<canvas id="out" width="480" height="360"></canvas>
-<div class="stats" id="stats">Загрузите видео или включите камеру</div>
+<canvas id="out" width="480" height="640"></canvas>
+<div class="stats" id="stats">Загрузите фото комнаты (например, ваши два кадра)</div>
 
 <script>
 const out = document.getElementById("out"), ctx = out.getContext("2d");
-const GW = 80, GH = 60, off = document.createElement("canvas");
+const vid = document.getElementById("vid");
+const GW = 80, GH = 106; // лёгкая сетка столбцов
+const off = document.createElement("canvas");
 off.width = GW; off.height = GH;
 const octx = off.getContext("2d", { willReadFrequently: true });
 
-let bg = null, tracks = [], nextId = 1, running = false, paused = false, showMask = false;
-let totalCars = 0, totalPeds = 0;
-
-function resetAll() {
-bg = null; tracks = []; nextId = 1; totalCars = 0; totalPeds = 0;
-carCount.textContent = 0; pedCount.textContent = 0;
-}
+let sourceImg = null, mode = "none", showFill = true;
 
 fileInput.onchange = e => {
-if (!e.target.files[0]) return;
-vid.srcObject = null; vid.src = URL.createObjectURL(e.target.files[0]);
-vid.play(); resetAll();
-if (!running) { running = true; requestAnimationFrame(loop); }
+const file = e.target.files[0];
+if (!file) return;
+const url = URL.createObjectURL(file);
+if (file.type.startsWith("image/")) {
+vid.pause(); vid.srcObject = null;
+const img = new Image();
+img.onload = () => {
+sourceImg = img; mode = "image";
+fitCanvas(img.naturalWidth, img.naturalHeight);
+renderOnce();
+};
+img.src = url;
+} else {
+sourceImg = null; vid.srcObject = null; vid.src = url;
+vid.onloadedmetadata = () => fitCanvas(vid.videoWidth, vid.videoHeight);
+vid.play(); mode = "video";
+requestAnimationFrame(loop);
+}
 };
 
 async function startCamera() {
 try {
-vid.src = "";
+sourceImg = null; vid.src = "";
 vid.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
-vid.play(); resetAll();
-if (!running) { running = true; requestAnimationFrame(loop); }
+vid.onloadedmetadata = () => fitCanvas(vid.videoWidth, vid.videoHeight);
+await vid.play(); mode = "video";
+requestAnimationFrame(loop);
 } catch (err) { alert("Ошибка камеры: " + err.message); }
 }
 
-function togglePause() {
-paused = !paused; paused ? vid.pause() : vid.play();
-pauseBtn.textContent = paused ? "▶️ Пуск" : "⏸️ Пауза";
+function fitCanvas(w, h) {
+if (!w || !h) return;
+out.width = 480;
+out.height = Math.round(480 * (h / w));
 }
 
-function toggleMask() {
-showMask = !showMask; maskBtn.classList.toggle("active", showMask);
+function toggleFill() {
+showFill = !showFill;
+fillBtn.classList.toggle("active", showFill);
+if (mode === "image") renderOnce();
 }
 
-function processFrame() {
-const t0 = performance.now();
-octx.drawImage(vid, 0, 0, GW, GH);
-const img = octx.getImageData(0, 0, GW, GH).data;
-const gray = new Float32Array(GW * GH);
-for (let i = 0; i < GW * GH; i++) gray[i] = 0.3 * img[i*4] + 0.59 * img[i*4+1] + 0.11 * img[i*4+2];
-
-if (!bg) { bg = new Float32Array(gray); return; }
-
-const th = +thresh.value, mask = new Uint8Array(GW * GH);
-let active = 0;
-for (let i = 0; i < GW * GH; i++) {
-if (Math.abs(gray[i] - bg[i]) > th) { mask[i] = 1; active++; bg[i] = 0.985 * bg[i] + 0.015 * gray[i]; }
-else bg[i] = 0.91 * bg[i] + 0.09 * gray[i];
-}
-if (active > GW * GH * 0.4) { for (let i = 0; i < GW * GH; i++) bg[i] = 0.7 * bg[i] + 0.3 * gray[i]; return; }
-
-// 1. Поиск силуэтов
-const vis = new Uint8Array(GW * GH), blobs = [];
-for (let y = 0; y < GH; y++) {
-for (let x = 0; x < GW; x++) {
-const idx = y * GW + x;
-if (mask[idx] && !vis[idx]) {
-const q = [idx]; vis[idx] = 1;
-let minX = x, maxX = x, minY = y, maxY = y, area = 0;
-while (q.length) {
-const c = q.pop(), cx = c % GW, cy = (c / GW) | 0;
-area++;
-if (cx < minX) minX = cx; if (cx > maxX) maxX = cx;
-if (cy < minY) minY = cy; if (cy > maxY) maxY = cy;
-for (let dy = -1; dy <= 1; dy++) {
-for (let dx = -1; dx <= 1; dx++) {
-const nx = cx + dx, ny = cy + dy, ni = ny * GW + nx;
-if (nx >= 0 && nx < GW && ny >= 0 && ny < GH && mask[ni] && !vis[ni]) { vis[ni] = 1; q.push(ni); }
-}
-}
-}
-const w = maxX - minX + 1, h = maxY - minY + 1;
-if (area >= 3 && (w >= 2 || h >= 2)) blobs.push({ minX, maxX, minY, maxY, w, h, area, cx: (minX+maxX)/2, cy: (minY+maxY)/2 });
-}
-}
+function colorDist(r1, g1, b1, r2, g2, b2) {
+return Math.hypot(r1 - r2, g1 - g2, b1 - b2);
 }
 
-// 2. Обновление треков
-const nextTracks = [], used = new Set();
-for (const b of blobs) {
-let best = null, bestD = Math.max(10, Math.max(b.w, b.h) * 0.5);
-for (const tr of tracks) {
-if (used.has(tr.id)) continue;
-const d = Math.hypot((tr.cx + tr.vx) - b.cx, (tr.cy + tr.vy) - b.cy);
-if (d < bestD) { bestD = d; best = tr; }
+// Главная идея: сверху вниз в каждом столбце ищем, где кончается "потолок"
+function findCeilingBoundary(data, w, h, tol) {
+// 1. Эталонный цвет потолка: медиана/среднее по верхней полоске (первые 8% высоты)
+const topRows = Math.max(3, Math.floor(h * 0.08));
+let sumR = 0, sumG = 0, sumB = 0, cnt = 0;
+for (let y = 0; y < topRows; y++) {
+for (let x = 0; x < w; x++) {
+const i = (y * w + x) * 4;
+sumR += data[i]; sumG += data[i + 1]; sumB += data[i + 2];
+cnt++;
 }
-const ratio = b.w / b.h;
-if (best) {
-used.add(best.id);
-best.vx = 0.75 * best.vx + 0.25 * (b.cx - best.cx);
-best.vy = 0.75 * best.vy + 0.25 * (b.cy - best.cy);
-Object.assign(best, { cx: b.cx, cy: b.cy, minX: b.minX, minY: b.minY, w: b.w, h: b.h, lost: 0 });
-best.age++;
-const sp = Math.hypot(best.vx, best.vy);
-if ((ratio >= 1.1 && b.area >= 9) || (b.area >= 10 && sp > 0.45)) best.carScore += 2;
-else if (b.h >= b.w && sp <= 0.45 && b.area <= 16) best.pedScore += 1;
-
-if (best.carScore >= 3) { best.label = "Авто"; best.color = "#00e676"; }
-else if (best.pedScore >= 4 && best.carScore < 2) { best.label = "Человек"; best.color = "#29b6f6"; }
-
-if (!best.counted && best.age >= 5 && sp > 0.2) {
-if (best.label === "Авто") { carCount.textContent = ++totalCars; best.counted = true; }
-else if (best.label === "Человек") { pedCount.textContent = ++totalPeds; best.counted = true; }
 }
-nextTracks.push(best);
+const refR = sumR / cnt, refG = sumG / cnt, refB = sumB / cnt;
+
+// 2. Идём по каждому столбцу сверху вниз до устойчивого отличия от потолка
+const boundary = new Float32Array(w);
+for (let x = 0; x < w; x++) {
+let hitY = topRows;
+let missStreak = 0;
+for (let y = topRows; y < Math.floor(h * 0.72); y++) {
+const i = (y * w + x) * 4;
+const d = colorDist(data[i], data[i + 1], data[i + 2], refR, refG, refB);
+if (d > tol) {
+missStreak++;
+// Требуем 3 пикселя подряд, чтобы мелкая трещина/тень не оборвала потолок
+if (missStreak >= 3) { hitY = y - 2; break; }
 } else {
-let label = "Объект", color = "#fbbc04", carScore = 0, pedScore = 0;
-if (ratio >= 1.15 && b.area >= 10) { label = "Авто"; color = "#00e676"; carScore = 3; }
-else if (b.h > b.w * 1.15 && b.h >= 3) { label = "Человек"; color = "#29b6f6"; pedScore = 2; }
-nextTracks.push({ id: nextId++, cx: b.cx, cy: b.cy, vx: 0, vy: 0, minX: b.minX, minY: b.minY, w: b.w, h: b.h, label, color, carScore, pedScore, age: 1, lost: 0, counted: false });
+missStreak = 0;
+hitY = y;
 }
 }
-
-for (const tr of tracks) {
-if (!used.has(tr.id) && tr.lost < 3 && tr.age >= 3) {
-tr.lost++; tr.cx += tr.vx; tr.cy += tr.vy; tr.minX += tr.vx; tr.minY += tr.vy;
-nextTracks.push(tr);
-}
+boundary[x] = hitY;
 }
 
-// 3. Склейка частей крупного объекта по одинаковой скорости
-for (let i = 0; i < nextTracks.length; i++) {
-for (let j = i + 1; j < nextTracks.length; j++) {
-const a = nextTracks[i], b = nextTracks[j];
-if (a.age < 2 || b.age < 2) continue;
-if (Math.hypot(a.cx - b.cx, a.cy - b.cy) < 12 && Math.hypot(a.vx - b.vx, a.vy - b.vy) < 0.25 && Math.hypot(a.vx, a.vy) > 0.3) {
-const minX = Math.min(a.minX, b.minX), minY = Math.min(a.minY, b.minY);
-const maxX = Math.max(a.minX + a.w, b.minX + b.w), maxY = Math.max(a.minY + a.h, b.minY + b.h);
-Object.assign(a, { minX, minY, w: maxX - minX, h: maxY - minY, cx: (minX+maxX)/2, cy: (minY+maxY)/2 });
-if (a.w / a.h >= 1.1) { a.label = "Авто"; a.color = "#00e676"; a.carScore = 4; }
-if (!a.counted && b.counted) a.counted = true;
-nextTracks.splice(j--, 1);
+// 3. Лёгкое сглаживание (окно 5 столбцов), чтобы линия была ровнее
+const smooth = new Float32Array(w);
+for (let x = 0; x < w; x++) {
+let s = 0, c = 0;
+for (let k = -2; k <= 2; k++) {
+const nx = x + k;
+if (nx >= 0 && nx < w) { s += boundary[nx]; c++; }
 }
+smooth[x] = s / c;
 }
-}
-tracks = nextTracks;
 
-// 4. Отрисовка
+return { boundary: smooth, ref: [refR, refG, refB] };
+}
+
+function renderOnce() {
+const src = mode === "image" ? sourceImg : vid;
+if (!src) return;
+const t0 = performance.now();
+
+octx.drawImage(src, 0, 0, GW, GH);
+const data = octx.getImageData(0, 0, GW, GH).data;
+const tol = +tolSlider.value;
+
+const { boundary } = findCeilingBoundary(data, GW, GH, tol);
+
+ctx.drawImage(src, 0, 0, out.width, out.height);
 const sx = out.width / GW, sy = out.height / GH;
-if (showMask) {
-ctx.fillStyle = "#000"; ctx.fillRect(0, 0, out.width, out.height); ctx.fillStyle = "#fff";
-for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) if (mask[y * GW + x]) ctx.fillRect(x * sx, y * sy, sx, sy);
-} else ctx.drawImage(vid, 0, 0, out.width, out.height);
 
-for (const tr of tracks) {
-if (tr.age < 2) continue;
-const sp = Math.hypot(tr.vx, tr.vy), rx = tr.minX * sx, ry = tr.minY * sy;
-ctx.strokeStyle = tr.color; ctx.lineWidth = 2.5;
-ctx.strokeRect(rx, ry, tr.w * sx, tr.h * sy);
-ctx.fillStyle = tr.color; ctx.font = "bold 13px system-ui";
-ctx.fillText(`#${tr.id} ${tr.label} v:${sp.toFixed(1)}`, rx, Math.max(15, ry - 4));
-if (sp > 0.15) {
-ctx.beginPath(); ctx.moveTo(tr.cx * sx, tr.cy * sy);
-ctx.lineTo((tr.cx + tr.vx * 6) * sx, (tr.cy + tr.vy * 6) * sy); ctx.stroke();
-}
-}
-stats.textContent = `Треков: ${tracks.filter(t => t.age >= 2).length} | ${(performance.now() - t0).toFixed(1)} мс`;
+// Заливка области потолка полупрозрачным бирюзовым
+if (showFill) {
+ctx.fillStyle = "rgba(34, 211, 238, 0.28)";
+ctx.beginPath();
+ctx.moveTo(0, 0);
+for (let x = 0; x < GW; x++) ctx.lineTo(x * sx, boundary[x] * sy);
+ctx.lineTo(out.width, 0);
+ctx.closePath();
+ctx.fill();
 }
 
-function loop() { if (!paused && !vid.paused && !vid.ended) processFrame(); requestAnimationFrame(loop); }
+// Жирная жёлтая граница "потолок — стена"
+ctx.strokeStyle = "#facc15";
+ctx.lineWidth = 3;
+ctx.beginPath();
+for (let x = 0; x < GW; x++) {
+const px = x * sx, py = boundary[x] * sy;
+if (x === 0) ctx.moveTo(px, py);
+else ctx.lineTo(px, py);
+}
+ctx.stroke();
+
+// Подпись зоны
+ctx.fillStyle = "#facc15";
+ctx.font = "bold 16px system-ui";
+ctx.fillText("ПОТОЛОК", 14, 26);
+
+// Доля потолка в кадре
+let avgY = 0;
+for (let x = 0; x < GW; x++) avgY += boundary[x];
+const pct = Math.round((avgY / GW / GH) * 100);
+stats.textContent = `Потолок: ~${pct}% кадра | ${(performance.now() - t0).toFixed(1)} мс`;
+}
+
+function loop() {
+if (mode === "video" && !vid.paused && !vid.ended) renderOnce();
+if (mode === "video") requestAnimationFrame(loop);
+}
 </script>
 </body>
 </html>
