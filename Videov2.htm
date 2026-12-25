@@ -3,145 +3,241 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Разметка комнаты по фото</title>
+<title>S-Bits: Потолок-квад</title>
 <style>
-:root { color-scheme: light dark; --bg:#f2f4f5; --fg:#182024; --btn:#dde3e6; --acc:#0b6e69; }
-@media (prefers-color-scheme: dark) { :root { --bg:#151a1d; --fg:#e8eef0; --btn:#2b3438; --acc:#2a9d94; } }
-body { font-family: system-ui, sans-serif; margin: 0 auto; padding: 10px; max-width: 640px; background: var(--bg); color: var(--fg); }
-.row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-label.btn, button, select { padding: 10px 12px; border: 0; border-radius: 6px; font-size: 15px; background: var(--btn); color: var(--fg); }
-label.btn { background: var(--acc); color: #fff; }
-input[type=file] { position: absolute; opacity: 0; width: 1px; height: 1px; }
-button[aria-pressed=true] { box-shadow: inset 0 -5px 0 var(--c); }
-button[aria-pressed=false] { opacity: .5; }
-canvas { width: 100%; border-radius: 6px; }
-#status { min-height: 1.4em; margin: 6px 0; }
+:root { color-scheme: dark; --bg:#121518; --panel:#1d2329; --fg:#e8eef2; --acc:#0f8a82; }
+body { font-family: system-ui, sans-serif; margin: 0 auto; padding: 10px; max-width: 640px; background: var(--bg); color: var(--fg); text-align: center; }
+.row { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-bottom: 8px; }
+label.btn, button { padding: 9px 12px; border: 0; border-radius: 6px; font-size: 14px; background: var(--panel); color: var(--fg); cursor: pointer; }
+label.btn, button.primary { background: var(--acc); color: #fff; }
+input[type=file] { display: none; }
+canvas { width: 100%; border-radius: 6px; background: #000; touch-action: none; }
+#info { font-family: monospace; font-size: 12px; color: #93c5fd; margin: 6px 0; min-height: 1.4em; }
 </style>
 </head>
 <body>
+
 <div class="row">
-<label class="btn">Выбрать фото<input type="file" id="pick" accept="image/*"></label>
-<label class="btn">Снять камерой<input type="file" id="shoot" accept="image/*" capture="environment"></label>
-<select id="model" aria-label="Модель">
-<option value="b0">Быстрая модель</option>
-<option value="b2">Точная (около 110 МБ)</option>
-</select>
+<label class="btn">Фото<input type="file" id="pick" accept="image/*"></label>
+<button class="primary" type="button" id="camBtn">Камера</button>
+<button type="button" id="autoBtn">Найти шов</button>
+<button type="button" id="resetBtn">Сброс</button>
 </div>
-<div class="row" id="layers"></div>
-<div id="status" role="status">Выберите фото комнаты</div>
-<canvas id="out" width="1" height="1"></canvas>
+<div id="info">Перетаскивай 4 точки потолка; пунктир = край обрезан кадром</div>
+<canvas id="out" width="480" height="640"></canvas>
 
-<script type="module">
-import { pipeline } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.2";
-
-const CLASSES = {
-ceiling: { name: "Потолок", rgb: [250, 204, 21] },
-wall: { name: "Стены", rgb: [56, 132, 248] },
-floor: { name: "Пол", rgb: [52, 190, 110] },
-windowpane: { name: "Окно", rgb: [236, 72, 153] },
-door: { name: "Дверь", rgb: [249, 115, 22] },
-curtain: { name: "Шторы", rgb: [167, 112, 250] }
-};
-
+<script>
 const $ = id => document.getElementById(id);
-const out = $("out"), ctx = out.getContext("2d", { willReadFrequently: true });
-const photo = document.createElement("canvas");
-const models = {};
-let found = [], enabled = {}, busy = false;
+const out = $("out"), ctx = out.getContext("2d");
+const vid = document.createElement("video");
+vid.playsInline = true; vid.muted = true;
 
-async function getModel(size) {
-if (!models[size]) {
-models[size] = await pipeline("image-segmentation",
-`Xenova/segformer-${size}-finetuned-ade-512-512`, {
-dtype: "fp32",
-progress_callback: p => {
-if (p.status === "progress") $("status").textContent = `Загрузка модели: ${Math.round(p.progress)}%`;
+const probe = document.createElement("canvas");
+probe.width = 128; probe.height = 96;
+const pCtx = probe.getContext("2d", { willReadFrequently: true });
+
+// p0: ближний-лево, p1: ближний-право, p2: дальний-право, p3: дальний-лево
+const defaultQuad = () => ([
+{ x: 0.00, y: 0.00 },
+{ x: 1.00, y: 0.00 },
+{ x: 0.78, y: 0.34 },
+{ x: 0.22, y: 0.30 }
+]);
+
+let quad = defaultQuad();
+let sourceImg = null, mode = "none", rafId = 0, dragIdx = -1;
+
+function stopCam() {
+cancelAnimationFrame(rafId); rafId = 0;
+vid.pause();
+if (vid.srcObject) { vid.srcObject.getTracks().forEach(t => t.stop()); vid.srcObject = null; }
 }
+
+function edgeClipped(a, b) {
+const eps = 0.015;
+const onLeft = a.x <= eps && b.x <= eps;
+const onRight = a.x >= 1 - eps && b.x >= 1 - eps;
+const onTop = a.y <= eps && b.y <= eps;
+const onBottom = a.y >= 1 - eps && b.y >= 1 - eps;
+return onLeft || onRight || onTop || onBottom;
+}
+
+function lineIntersect(a, b, c, d) {
+const x1 = a.x, y1 = a.y, x2 = b.x, y2 = b.y;
+const x3 = c.x, y3 = c.y, x4 = d.x, y4 = d.y;
+const den = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+if (Math.abs(den) < 1e-6) return null;
+const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / den;
+return { x: x1 + t * (x2 - x1), y: y1 + t * (y2 - y1) };
+}
+
+function detectCeilingQuad(src) {
+const t0 = performance.now();
+const w = probe.width, h = probe.height;
+pCtx.drawImage(src, 0, 0, w, h);
+const data = pCtx.getImageData(0, 0, w, h).data;
+
+const luma = (x, y) => {
+const i = (y * w + x) * 4;
+return 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+};
+
+// Ищем самый сильный горизонтальный шов в верхней 65% кадра (лево/центр/право)
+const bandSeam = (x0, x1) => {
+let bestY = Math.round(h * 0.32), bestScore = -1;
+const maxY = Math.round(h * 0.65);
+for (let y = 3; y < maxY; y++) {
+let sum = 0, n = 0;
+for (let x = x0; x < x1; x += 2) {
+sum += Math.abs(luma(x, y + 1) - luma(x, y - 1));
+n++;
+}
+const score = sum / Math.max(1, n);
+if (score > bestScore) { bestScore = score; bestY = y; }
+}
+return { y: bestY / h, score: bestScore };
+};
+
+const L = bandSeam(2, Math.floor(w * 0.35));
+const C = bandSeam(Math.floor(w * 0.35), Math.floor(w * 0.65));
+const R = bandSeam(Math.floor(w * 0.65), w - 2);
+
+// Излом/глубина: берём более высокую точку шва как дальнюю грань
+const yFar = Math.min(L.y, C.y, R.y);
+const tilt = Math.max(-0.18, Math.min(0.18, (R.y - L.y) * 0.6));
+const kinkX = C.y < L.y && C.y < R.y ? 0.52 : (L.y < R.y ? 0.28 : 0.72);
+
+quad = [
+{ x: 0.00, y: 0.00 },
+{ x: 1.00, y: 0.00 },
+{ x: Math.min(0.95, Math.max(0.55, kinkX + 0.24)), y: Math.max(0.08, Math.min(0.75, yFar + tilt * 0.5)) },
+{ x: Math.max(0.05, Math.min(0.45, kinkX - 0.24)), y: Math.max(0.08, Math.min(0.75, yFar - tilt * 0.5)) }
+];
+
+return (performance.now() - t0).toFixed(1);
+}
+
+function renderOnce(detectMs = null) {
+const src = mode === "image" ? sourceImg : vid;
+if (!src) return;
+
+ctx.drawImage(src, 0, 0, out.width, out.height);
+const pts = quad.map(p => ({ x: p.x * out.width, y: p.y * out.height }));
+
+// Заливка потолка
+ctx.beginPath();
+pts.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+ctx.closePath();
+ctx.fillStyle = "rgba(250, 204, 21, 0.20)";
+ctx.fill();
+
+// Рёбра с учётом обрезки краем кадра
+const clippedFlags = [];
+for (let i = 0; i < 4; i++) {
+const a = quad[i], b = quad[(i + 1) % 4];
+const isClipped = edgeClipped(a, b);
+clippedFlags.push(isClipped);
+ctx.save();
+ctx.beginPath();
+ctx.moveTo(pts[i].x, pts[i].y);
+ctx.lineTo(pts[(i + 1) % 4].x, pts[(i + 1) % 4].y);
+ctx.strokeStyle = i >= 2 ? "#38bdf8" : "#facc15";
+ctx.lineWidth = i >= 2 ? 3 : 2;
+if (isClipped) ctx.setLineDash([8, 6]);
+ctx.stroke();
+ctx.restore();
+}
+
+// Слабая оценка схода боковых рёбер (если они не параллельны)
+const vp = lineIntersect(quad[0], quad[3], quad[1], quad[2]);
+if (vp && vp.x >= -1 && vp.x <= 2 && vp.y >= -1 && vp.y <= 2) {
+ctx.save();
+ctx.strokeStyle = "rgba(148, 163, 184, 0.45)";
+ctx.setLineDash([4, 6]);
+ctx.beginPath();
+ctx.moveTo(pts[3].x, pts[3].y); ctx.lineTo(vp.x * out.width, vp.y * out.height);
+ctx.moveTo(pts[2].x, pts[2].y); ctx.lineTo(vp.x * out.width, vp.y * out.height);
+ctx.stroke();
+ctx.restore();
+}
+
+// Узлы
+pts.forEach((p, i) => {
+ctx.fillStyle = i >= 2 ? "#38bdf8" : "#facc15";
+ctx.strokeStyle = "#111";
+ctx.lineWidth = 2;
+ctx.beginPath(); ctx.arc(p.x, p.y, 9, 0, Math.PI * 2);
+ctx.fill(); ctx.stroke();
+ctx.fillStyle = "#111"; ctx.font = "bold 11px system-ui";
+ctx.fillText(`P${i}`, p.x - 7, p.y + 4);
 });
-}
-return models[size];
+
+const clipCount = clippedFlags.filter(Boolean).length;
+const vpTxt = vp ? `VP(${vp.x.toFixed(2)}, ${vp.y.toFixed(2)})` : "VP(параллельно)";
+const msTxt = detectMs !== null ? ` | шов: ${detectMs} мс` : "";
+$("info").textContent = `Обрезано рёбер: ${clipCount}/4 | ${vpTxt}${msTxt}`;
 }
 
-async function loadPhoto(file) {
-const img = await createImageBitmap(file, { imageOrientation: "from-image" });
-const k = Math.min(1, 800 / Math.max(img.width, img.height));
-photo.width = out.width = Math.round(img.width * k);
-photo.height = out.height = Math.round(img.height * k);
-photo.getContext("2d").drawImage(img, 0, 0, photo.width, photo.height);
-img.close();
-}
+$("pick").onchange = e => {
+const f = e.target.files[0];
+if (!f) return;
+stopCam();
+const url = URL.createObjectURL(f);
+const img = new Image();
+img.onload = () => {
+sourceImg = img; mode = "image";
+out.width = 480;
+out.height = Math.round(480 * (img.naturalHeight / img.naturalWidth));
+const ms = detectCeilingQuad(img);
+renderOnce(ms);
+URL.revokeObjectURL(url);
+};
+img.src = url;
+};
 
-async function analyze() {
-if (busy || !photo.width) return;
-busy = true;
-found = [];
-$("layers").textContent = "";
-draw();
+$("camBtn").onclick = async () => {
 try {
-const model = await getModel($("model").value);
-$("status").textContent = "Распознаю, подождите…";
-const result = await model(photo.toDataURL("image/jpeg", 0.92));
-found = result.filter(r => CLASSES[r.label]);
-makeButtons();
-draw();
-$("status").textContent = found.length ? "Готово. Кнопки включают и выключают слои" : "Стены, пол и проёмы не найдены";
-} catch (e) {
-$("status").textContent = "Ошибка: " + e.message;
-}
-busy = false;
-}
-
-function makeButtons() {
-$("layers").textContent = "";
-enabled = {};
-for (const r of found) {
-const c = CLASSES[r.label];
-let n = 0;
-for (const v of r.mask.data) if (v > 127) n++;
-enabled[r.label] = true;
-const b = document.createElement("button");
-b.textContent = `${c.name} ${Math.round(100 * n / r.mask.data.length)}%`;
-b.style.setProperty("--c", `rgb(${c.rgb})`);
-b.setAttribute("aria-pressed", "true");
-b.onclick = () => {
-enabled[r.label] = !enabled[r.label];
-b.setAttribute("aria-pressed", enabled[r.label]);
-draw();
+stopCam();
+sourceImg = null;
+vid.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
+await vid.play();
+out.width = 480;
+out.height = Math.round(480 * ((vid.videoHeight || 640) / (vid.videoWidth || 480)));
+mode = "video";
+const loop = () => {
+if (mode !== "video") return;
+const ms = detectCeilingQuad(vid);
+renderOnce(ms);
+rafId = requestAnimationFrame(loop);
 };
-$("layers").append(b);
-}
-}
-
-function draw() {
-ctx.drawImage(photo, 0, 0);
-const W = out.width, H = out.height;
-const frame = ctx.getImageData(0, 0, W, H), px = frame.data;
-for (const r of found) {
-if (!enabled[r.label]) continue;
-const m = r.mask.data, mw = r.mask.width, rgb = CLASSES[r.label].rgb;
-for (let i = 0; i < m.length; i++) {
-if (m[i] <= 127) continue;
-const x = i % mw, y = (i / mw) | 0, j = i * 4;
-const edge = x < 2 || y < 2 || x >= mw - 2 || i + 2 * mw >= m.length ||
-m[i - 2] <= 127 || m[i + 2] <= 127 || m[i - 2 * mw] <= 127 || m[i + 2 * mw] <= 127;
-const a = edge ? 1 : 0.4;
-for (let k = 0; k < 3; k++) px[j + k] = px[j + k] * (1 - a) + rgb[k] * a;
-}
-}
-ctx.putImageData(frame, 0, 0);
-}
-
-for (const input of [$("pick"), $("shoot")]) {
-input.onchange = async () => {
-const file = input.files[0];
-input.value = "";
-if (!file || busy) return;
-try { await loadPhoto(file); }
-catch (e) { $("status").textContent = "Не удалось открыть фото: " + e.message; return; }
-analyze();
+rafId = requestAnimationFrame(loop);
+} catch (err) { $("info").textContent = "Камера: " + err.message; }
 };
-}
-$("model").onchange = analyze;
+
+$("autoBtn").onclick = () => {
+const src = mode === "image" ? sourceImg : vid;
+if (!src) return;
+renderOnce(detectCeilingQuad(src));
+};
+
+$("resetBtn").onclick = () => {
+quad = defaultQuad();
+if (mode === "image") renderOnce();
+};
+
+out.addEventListener("pointerdown", e => {
+const r = out.getBoundingClientRect();
+const x = (e.clientX - r.left) / r.width, y = (e.clientY - r.top) / r.height;
+dragIdx = quad.findIndex(p => Math.hypot(p.x - x, p.y - y) < 0.09);
+});
+out.addEventListener("pointermove", e => {
+if (dragIdx < 0) return;
+const r = out.getBoundingClientRect();
+quad[dragIdx].x = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+quad[dragIdx].y = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+if (mode === "image") renderOnce();
+});
+window.addEventListener("pointerup", () => { dragIdx = -1; });
 </script>
 </body>
 </html>
