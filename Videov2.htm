@@ -1,243 +1,181 @@
 <!DOCTYPE html>
-<html lang="ru">
-<head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>S-Bits: Потолок-квад</title>
-<style>
-:root { color-scheme: dark; --bg:#121518; --panel:#1d2329; --fg:#e8eef2; --acc:#0f8a82; }
-body { font-family: system-ui, sans-serif; margin: 0 auto; padding: 10px; max-width: 640px; background: var(--bg); color: var(--fg); text-align: center; }
-.row { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-bottom: 8px; }
-label.btn, button { padding: 9px 12px; border: 0; border-radius: 6px; font-size: 14px; background: var(--panel); color: var(--fg); cursor: pointer; }
-label.btn, button.primary { background: var(--acc); color: #fff; }
-input[type=file] { display: none; }
-canvas { width: 100%; border-radius: 6px; background: #000; touch-action: none; }
-#info { font-family: monospace; font-size: 12px; color: #93c5fd; margin: 6px 0; min-height: 1.4em; }
-</style>
-</head>
-<body>
-
-<div class="row">
-<label class="btn">Фото<input type="file" id="pick" accept="image/*"></label>
-<button class="primary" type="button" id="camBtn">Камера</button>
-<button type="button" id="autoBtn">Найти шов</button>
-<button type="button" id="resetBtn">Сброс</button>
-</div>
-<div id="info">Перетаскивай 4 точки потолка; пунктир = край обрезан кадром</div>
-<canvas id="out" width="480" height="640"></canvas>
-
+<title>Вертикаль от акселерометра</title>
+<style>body{font-family:system-ui;margin:10px}canvas,video{width:100%;max-width:640px}video{max-height:35vh}button{padding:10px 16px;font-size:16px}</style>
+<button id="cam">Камера</button> <button id="shot">Снимок</button><br>
+Фото из галереи: <input type="file" id="pick" accept="image/*">
+<video id="vid" playsinline muted></video>
+<div id="live"></div>
+<div id="info"></div>
+<canvas id="c"></canvas>
 <script>
-const $ = id => document.getElementById(id);
-const out = $("out"), ctx = out.getContext("2d");
-const vid = document.createElement("video");
-vid.playsInline = true; vid.muted = true;
+const c=document.getElementById('c'), ctx=c.getContext('2d',{willReadFrequently:true});
+let g=null; // сглаженные показания акселерометра
 
-const probe = document.createElement("canvas");
-probe.width = 128; probe.height = 96;
-const pCtx = probe.getContext("2d", { willReadFrequently: true });
-
-// p0: ближний-лево, p1: ближний-право, p2: дальний-право, p3: дальний-лево
-const defaultQuad = () => ([
-{ x: 0.00, y: 0.00 },
-{ x: 1.00, y: 0.00 },
-{ x: 0.78, y: 0.34 },
-{ x: 0.22, y: 0.30 }
-]);
-
-let quad = defaultQuad();
-let sourceImg = null, mode = "none", rafId = 0, dragIdx = -1;
-
-function stopCam() {
-cancelAnimationFrame(rafId); rafId = 0;
-vid.pause();
-if (vid.srcObject) { vid.srcObject.getTracks().forEach(t => t.stop()); vid.srcObject = null; }
-}
-
-function edgeClipped(a, b) {
-const eps = 0.015;
-const onLeft = a.x <= eps && b.x <= eps;
-const onRight = a.x >= 1 - eps && b.x >= 1 - eps;
-const onTop = a.y <= eps && b.y <= eps;
-const onBottom = a.y >= 1 - eps && b.y >= 1 - eps;
-return onLeft || onRight || onTop || onBottom;
-}
-
-function lineIntersect(a, b, c, d) {
-const x1 = a.x, y1 = a.y, x2 = b.x, y2 = b.y;
-const x3 = c.x, y3 = c.y, x4 = d.x, y4 = d.y;
-const den = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
-if (Math.abs(den) < 1e-6) return null;
-const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / den;
-return { x: x1 + t * (x2 - x1), y: y1 + t * (y2 - y1) };
-}
-
-function detectCeilingQuad(src) {
-const t0 = performance.now();
-const w = probe.width, h = probe.height;
-pCtx.drawImage(src, 0, 0, w, h);
-const data = pCtx.getImageData(0, 0, w, h).data;
-
-const luma = (x, y) => {
-const i = (y * w + x) * 4;
-return 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-};
-
-// Ищем самый сильный горизонтальный шов в верхней 65% кадра (лево/центр/право)
-const bandSeam = (x0, x1) => {
-let bestY = Math.round(h * 0.32), bestScore = -1;
-const maxY = Math.round(h * 0.65);
-for (let y = 3; y < maxY; y++) {
-let sum = 0, n = 0;
-for (let x = x0; x < x1; x += 2) {
-sum += Math.abs(luma(x, y + 1) - luma(x, y - 1));
-n++;
-}
-const score = sum / Math.max(1, n);
-if (score > bestScore) { bestScore = score; bestY = y; }
-}
-return { y: bestY / h, score: bestScore };
-};
-
-const L = bandSeam(2, Math.floor(w * 0.35));
-const C = bandSeam(Math.floor(w * 0.35), Math.floor(w * 0.65));
-const R = bandSeam(Math.floor(w * 0.65), w - 2);
-
-// Излом/глубина: берём более высокую точку шва как дальнюю грань
-const yFar = Math.min(L.y, C.y, R.y);
-const tilt = Math.max(-0.18, Math.min(0.18, (R.y - L.y) * 0.6));
-const kinkX = C.y < L.y && C.y < R.y ? 0.52 : (L.y < R.y ? 0.28 : 0.72);
-
-quad = [
-{ x: 0.00, y: 0.00 },
-{ x: 1.00, y: 0.00 },
-{ x: Math.min(0.95, Math.max(0.55, kinkX + 0.24)), y: Math.max(0.08, Math.min(0.75, yFar + tilt * 0.5)) },
-{ x: Math.max(0.05, Math.min(0.45, kinkX - 0.24)), y: Math.max(0.08, Math.min(0.75, yFar - tilt * 0.5)) }
-];
-
-return (performance.now() - t0).toFixed(1);
-}
-
-function renderOnce(detectMs = null) {
-const src = mode === "image" ? sourceImg : vid;
-if (!src) return;
-
-ctx.drawImage(src, 0, 0, out.width, out.height);
-const pts = quad.map(p => ({ x: p.x * out.width, y: p.y * out.height }));
-
-// Заливка потолка
-ctx.beginPath();
-pts.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
-ctx.closePath();
-ctx.fillStyle = "rgba(250, 204, 21, 0.20)";
-ctx.fill();
-
-// Рёбра с учётом обрезки краем кадра
-const clippedFlags = [];
-for (let i = 0; i < 4; i++) {
-const a = quad[i], b = quad[(i + 1) % 4];
-const isClipped = edgeClipped(a, b);
-clippedFlags.push(isClipped);
-ctx.save();
-ctx.beginPath();
-ctx.moveTo(pts[i].x, pts[i].y);
-ctx.lineTo(pts[(i + 1) % 4].x, pts[(i + 1) % 4].y);
-ctx.strokeStyle = i >= 2 ? "#38bdf8" : "#facc15";
-ctx.lineWidth = i >= 2 ? 3 : 2;
-if (isClipped) ctx.setLineDash([8, 6]);
-ctx.stroke();
-ctx.restore();
-}
-
-// Слабая оценка схода боковых рёбер (если они не параллельны)
-const vp = lineIntersect(quad[0], quad[3], quad[1], quad[2]);
-if (vp && vp.x >= -1 && vp.x <= 2 && vp.y >= -1 && vp.y <= 2) {
-ctx.save();
-ctx.strokeStyle = "rgba(148, 163, 184, 0.45)";
-ctx.setLineDash([4, 6]);
-ctx.beginPath();
-ctx.moveTo(pts[3].x, pts[3].y); ctx.lineTo(vp.x * out.width, vp.y * out.height);
-ctx.moveTo(pts[2].x, pts[2].y); ctx.lineTo(vp.x * out.width, vp.y * out.height);
-ctx.stroke();
-ctx.restore();
-}
-
-// Узлы
-pts.forEach((p, i) => {
-ctx.fillStyle = i >= 2 ? "#38bdf8" : "#facc15";
-ctx.strokeStyle = "#111";
-ctx.lineWidth = 2;
-ctx.beginPath(); ctx.arc(p.x, p.y, 9, 0, Math.PI * 2);
-ctx.fill(); ctx.stroke();
-ctx.fillStyle = "#111"; ctx.font = "bold 11px system-ui";
-ctx.fillText(`P${i}`, p.x - 7, p.y + 4);
+addEventListener('devicemotion',e=>{
+const a=e.accelerationIncludingGravity;
+if(!a||a.x==null) return;
+g=g?[g[0]*.8+a.x*.2, g[1]*.8+a.y*.2, g[2]*.8+a.z*.2]:[a.x,a.y,a.z];
+const tilt=Math.atan2(-g[2],g[1])*180/Math.PI, roll=Math.atan2(g[0],g[1])*180/Math.PI;
+live.textContent=`Камера вверх ${tilt.toFixed(0)}°, завал ${roll.toFixed(0)}°`;
 });
 
-const clipCount = clippedFlags.filter(Boolean).length;
-const vpTxt = vp ? `VP(${vp.x.toFixed(2)}, ${vp.y.toFixed(2)})` : "VP(параллельно)";
-const msTxt = detectMs !== null ? ` | шов: ${detectMs} мс` : "";
-$("info").textContent = `Обрезано рёбер: ${clipCount}/4 | ${vpTxt}${msTxt}`;
-}
-
-$("pick").onchange = e => {
-const f = e.target.files[0];
-if (!f) return;
-stopCam();
-const url = URL.createObjectURL(f);
-const img = new Image();
-img.onload = () => {
-sourceImg = img; mode = "image";
-out.width = 480;
-out.height = Math.round(480 * (img.naturalHeight / img.naturalWidth));
-const ms = detectCeilingQuad(img);
-renderOnce(ms);
-URL.revokeObjectURL(url);
-};
-img.src = url;
-};
-
-$("camBtn").onclick = async () => {
-try {
-stopCam();
-sourceImg = null;
-vid.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
+cam.onclick=async()=>{
+try{
+vid.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280}}});
 await vid.play();
-out.width = 480;
-out.height = Math.round(480 * ((vid.videoHeight || 640) / (vid.videoWidth || 480)));
-mode = "video";
-const loop = () => {
-if (mode !== "video") return;
-const ms = detectCeilingQuad(vid);
-renderOnce(ms);
-rafId = requestAnimationFrame(loop);
+}catch(e){info.textContent='Камера: '+e.message;}
 };
-rafId = requestAnimationFrame(loop);
-} catch (err) { $("info").textContent = "Камера: " + err.message; }
+shot.onclick=()=>{
+if(!vid.videoWidth) return info.textContent='Сначала включите камеру';
+// вниз в координатах кадра: x вправо, y вниз, z вперёд
+const down=g && Math.abs(g[1])>Math.abs(g[0]) ? [-g[0],g[1],g[2]] : null;
+run(vid,vid.videoWidth,vid.videoHeight,down);
 };
-
-$("autoBtn").onclick = () => {
-const src = mode === "image" ? sourceImg : vid;
-if (!src) return;
-renderOnce(detectCeilingQuad(src));
+pick.onchange=async()=>{
+if(!pick.files[0]) return;
+const b=await createImageBitmap(pick.files[0],{imageOrientation:'from-image'});
+run(b,b.width,b.height,null);
 };
 
-$("resetBtn").onclick = () => {
-quad = defaultQuad();
-if (mode === "image") renderOnce();
-};
+function segments(W,H,rgba){
+const N=W*H, gr=new Float32Array(N), b=new Float32Array(N), mag=new Float32Array(N), ang=new Float32Array(N), used=new Uint8Array(N), order=[], segs=[];
+for(let i=0;i<N;i++) gr[i]=.3*rgba[4*i]+.6*rgba[4*i+1]+.1*rgba[4*i+2];
+for(let y=1;y<H-1;y++) for(let x=1;x<W-1;x++){
+const i=y*W+x;
+b[i]=(gr[i-W-1]+gr[i-W]+gr[i-W+1]+gr[i-1]+gr[i]+gr[i+1]+gr[i+W-1]+gr[i+W]+gr[i+W+1])/9;
+}
+for(let y=2;y<H-2;y++) for(let x=2;x<W-2;x++){
+const i=y*W+x;
+const gx=b[i-W+1]+2*b[i+1]+b[i+W+1]-b[i-W-1]-2*b[i-1]-b[i+W-1];
+const gy=b[i+W-1]+2*b[i+W]+b[i+W+1]-b[i-W-1]-2*b[i-W]-b[i-W+1];
+mag[i]=Math.hypot(gx,gy); ang[i]=Math.atan2(gy,gx);
+if(mag[i]>24) order.push(i);
+}
+order.sort((p,q)=>mag[q]-mag[p]);
+for(const seed of order){
+if(used[seed]) continue;
+const reg=[seed]; used[seed]=1;
+let sx=Math.cos(ang[seed]), sy=Math.sin(ang[seed]);
+for(let k=0;k<reg.length;k++){
+const a=Math.atan2(sy,sx);
+for(const d of [-W-1,-W,-W+1,-1,1,W-1,W,W+1]){
+const j=reg[k]+d;
+if(used[j]||mag[j]<=24) continue;
+let df=Math.abs(ang[j]-a); if(df>Math.PI) df=2*Math.PI-df;
+if(df<.39){used[j]=1; reg.push(j); sx+=Math.cos(ang[j]); sy+=Math.sin(ang[j]);}
+}
+}
+if(reg.length<25) continue;
+let w=0,mx=0,my=0,xx=0,yy=0,xy=0,lo=0,hi=0;
+for(const i of reg){w+=mag[i]; mx+=mag[i]*(i%W); my+=mag[i]*(i/W|0);}
+mx/=w; my/=w;
+for(const i of reg){const x=i%W-mx, y=(i/W|0)-my; xx+=mag[i]*x*x; yy+=mag[i]*y*y; xy+=mag[i]*x*y;}
+const t=.5*Math.atan2(2*xy,xx-yy), dx=Math.cos(t), dy=Math.sin(t);
+for(const i of reg){const p=(i%W-mx)*dx+((i/W|0)-my)*dy; lo=Math.min(lo,p); hi=Math.max(hi,p);}
+if(hi-lo<25||Math.sqrt(Math.max(0,(xx+yy-Math.hypot(xx-yy,2*xy))/(2*w)))>2) continue;
+segs.push({x1:mx+lo*dx,y1:my+lo*dy,x2:mx+hi*dx,y2:my+hi*dy,mx,my,dx,dy,len:hi-lo,group:-1});
+}
+return segs.sort((p,q)=>q.len-p.len);
+}
 
-out.addEventListener("pointerdown", e => {
-const r = out.getBoundingClientRect();
-const x = (e.clientX - r.left) / r.width, y = (e.clientY - r.top) / r.height;
-dragIdx = quad.findIndex(p => Math.hypot(p.x - x, p.y - y) < 0.09);
-});
-out.addEventListener("pointermove", e => {
-if (dragIdx < 0) return;
-const r = out.getBoundingClientRect();
-quad[dragIdx].x = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
-quad[dragIdx].y = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
-if (mode === "image") renderOnce();
-});
-window.addEventListener("pointerup", () => { dragIdx = -1; });
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const unit=a=>{const n=Math.hypot(...a)||1; return a.map(v=>v/n);};
+const line=s=>cross([s.x1,s.y1,1],[s.x2,s.y2,1]);
+function error(s,v){
+const x=v[0]-v[2]*s.mx, y=v[1]-v[2]*s.my;
+return Math.abs(s.dx*y-s.dy*x)/(Math.hypot(x,y)||1);
+}
+function best(cands,pool){
+let res=null, top=0;
+for(const v of cands){
+let sum=0;
+for(const s of pool){const e=error(s,v); if(e<.035) sum+=s.len*(1-e/.035);}
+if(sum>top){top=sum; res=v;}
+}
+return res;
+}
+
+function findCorner(vp,segs,W,H,above){
+const groups=[0,1,2].map(n=>segs.filter(s=>s.group===n));
+let res=null, top=0;
+function test(x,y){
+if(!above(x,y)) return; // угол потолка всегда выше горизонта
+const sum=(n,ok)=>{let a=0; for(const s of groups[n]) if(Math.abs((x-s.mx)*s.dy-(y-s.my)*s.dx)<6&&ok(s)) a+=s.len; return a;};
+const down=sum(0,s=>s.my>y), up=sum(0,s=>s.my<y-20);
+for(const [l,r] of [[1,2],[2,1]]){
+const score=Math.sqrt(sum(l,s=>s.mx<x&&s.my<y+10)*sum(r,s=>s.mx>x&&s.my<y+10))*(1+down/(down+50))/(1+up/50)*(1-y/H);
+if(score>top){top=score; res={x,y,l,r};}
+}
+}
+for(let y=H*.03;y<H*.75;y+=7) for(let x=W*.05;x<W*.95;x+=7) test(x,y);
+if(!res) return null;
+const {x:bx,y:by}=res;
+for(let y=by-7;y<=by+7;y+=2) for(let x=bx-7;x<=bx+7;x+=2) test(x,y);
+const {x,y,l,r}=res;
+const ray=(n,sign)=>{const v=vp[n], a=v[0]-v[2]*x, b=v[1]-v[2]*y, k=sign(a,b)/(Math.hypot(a,b)||1); return [a*k,b*k];};
+return {x,y,rays:[ray(0,(a,b)=>b<0?-1:1),ray(l,a=>a<0?1:-1),ray(r,a=>a<0?-1:1)]};
+}
+
+function drawFaces({x,y,rays},K){
+const [down,left,right]=rays.map(([a,b])=>[a*K,b*K]), C=[x,y], up=[0,-K];
+const add=(...v)=>v.reduce((p,q)=>[p[0]+q[0],p[1]+q[1]]);
+const path=p=>{ctx.beginPath(); p.forEach(q=>ctx.lineTo(q[0],q[1])); ctx.closePath();};
+const face=(color,p)=>{path(p); ctx.fillStyle=color; ctx.fill();};
+face('rgba(255,210,0,.3)',[C,add(C,left),add(C,left,up),add(C,right,up),add(C,right)]);
+face('rgba(40,130,255,.25)',[C,add(C,left),add(C,left,down),add(C,down)]);
+face('rgba(255,60,60,.25)',[C,add(C,right),add(C,right,down),add(C,down)]);
+ctx.strokeStyle='#ff0'; ctx.lineWidth=3;
+for(const e of [down,left,right]){path([C,add(C,e)]); ctx.stroke();}
+}
+
+function run(src,sw,sh,sensor){
+const k=Math.min(1,640/Math.max(sw,sh)), W=c.width=Math.round(sw*k), H=c.height=Math.round(sh*k);
+ctx.drawImage(src,0,0,W,H);
+const t0=performance.now(), segs=segments(W,H,ctx.getImageData(0,0,W,H).data);
+const f=.75*Math.max(W,H), cx=W/2, cy=H/2;
+const ray=v=>[(v[0]-cx*v[2])/f,(v[1]-cy*v[2])/f,v[2]];
+const point=d=>[f*d[0]+cx*d[2],f*d[1]+cy*d[2],d[2]];
+const assign=(v,n,tol)=>{for(const s of segs) if(s.group<0&&error(s,v)<tol) s.group=n;};
+
+// вертикаль по линиям
+const steep=segs.filter(s=>Math.abs(s.dy)>.95).slice(0,80), cands=[];
+steep.forEach((a,i)=>steep.slice(i+1).forEach(b=>cands.push(cross(line(a),line(b)))));
+const vl=best(cands,steep);
+let fromLines=vl&&unit(ray(vl));
+if(fromLines&&fromLines[1]<0) fromLines=fromLines.map(v=>-v);
+const down=sensor?unit(sensor):fromLines;
+let text='Вертикаль не найдена';
+if(down){
+text='Вертикаль: '+(sensor?'от акселерометра':'по линиям');
+if(sensor&&fromLines){
+const cos=down.reduce((a,v,i)=>a+v*fromLines[i],0);
+text+=`, расхождение с линиями ${(Math.acos(Math.min(1,cos))*180/Math.PI).toFixed(1)}°`;
+}
+const v1=point(down); assign(v1,0,.035);
+// горизонт известен, поэтому для направления хватает одного отрезка
+const horizon=[down[0]/f,down[1]/f,down[2]-(cx*down[0]+cy*down[1])/f];
+const rest=segs.filter(s=>s.group<0);
+const v2=best(rest.slice(0,120).map(s=>cross(horizon,line(s))),rest);
+if(v2){
+assign(v2,1,.035);
+const v3=point(cross(down,unit(ray(v2))));
+assign(v3,2,.05);
+const above=(x,y)=>(x-cx)/f*down[0]+(y-cy)/f*down[1]+down[2]<0;
+const corner=findCorner([v1,v2,v3],segs,W,H,above);
+if(corner) drawFaces(corner,3*Math.max(W,H)); else text+=', угол не найден';
+}
+// линия горизонта
+ctx.strokeStyle='#fff'; ctx.lineWidth=1; ctx.setLineDash([8,6]);
+const hy=x=>-(horizon[0]*x+horizon[2])/horizon[1];
+ctx.beginPath(); ctx.moveTo(0,hy(0)); ctx.lineTo(W,hy(W)); ctx.stroke(); ctx.setLineDash([]);
+}
+const colors=['#2f6','#f44','#39f'];
+for(const s of segs){
+ctx.strokeStyle=colors[s.group]||'#999'; ctx.lineWidth=s.group<0?1:2;
+ctx.beginPath(); ctx.moveTo(s.x1,s.y1); ctx.lineTo(s.x2,s.y2); ctx.stroke();
+}
+info.textContent=`${text}. ${Math.round(performance.now()-t0)} мс`;
+}
 </script>
-</body>
-</html>
