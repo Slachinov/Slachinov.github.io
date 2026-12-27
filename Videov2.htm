@@ -2,12 +2,13 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Вертикаль от акселерометра</title>
-<style>body{font-family:system-ui;margin:10px}canvas,video{width:100%;max-width:640px}video{max-height:35vh}button{padding:10px 16px;font-size:16px}</style>
+<style>body{font-family:system-ui;margin:10px}canvas,video{width:100%;max-width:640px}video{max-height:35vh}button,#save{padding:10px 16px;font-size:16px}#save{display:block}</style>
 <button id="cam">Камера</button> <button id="shot">Снимок</button><br>
 Фото из галереи: <input type="file" id="pick" accept="image/*">
 <video id="vid" playsinline muted></video>
 <div id="live"></div>
 <div id="info"></div>
+<a id="save" hidden>⬇ Сохранить фото без разметки</a>
 <canvas id="c"></canvas>
 <script>
 const c=document.getElementById('c'), ctx=c.getContext('2d',{willReadFrequently:true});
@@ -34,9 +35,12 @@ const down=g && Math.abs(g[1])>Math.abs(g[0]) ? [-g[0],g[1],g[2]] : null;
 run(vid,vid.videoWidth,vid.videoHeight,down);
 };
 pick.onchange=async()=>{
-if(!pick.files[0]) return;
-const b=await createImageBitmap(pick.files[0],{imageOrientation:'from-image'});
-run(b,b.width,b.height,null);
+const file=pick.files[0];
+if(!file) return;
+// вертикаль, записанная в имени сохранённого файла
+const m=file.name.match(/room_(-?\d+\.\d\d)_(-?\d+\.\d\d)_(-?\d+\.\d\d)/);
+const b=await createImageBitmap(file,{imageOrientation:'from-image'});
+run(b,b.width,b.height,m?m.slice(1).map(Number):null);
 };
 
 function segments(W,H,rgba){
@@ -133,6 +137,18 @@ for(const e of [down,left,right]){path([C,add(C,e)]); ctx.stroke();}
 function run(src,sw,sh,sensor){
 const k=Math.min(1,640/Math.max(sw,sh)), W=c.width=Math.round(sw*k), H=c.height=Math.round(sh*k);
 ctx.drawImage(src,0,0,W,H);
+
+// ссылка на чистый кадр в полном размере
+const full=document.createElement('canvas');
+full.width=sw; full.height=sh;
+full.getContext('2d').drawImage(src,0,0,sw,sh);
+full.toBlob(blob=>{
+if(save.href) URL.revokeObjectURL(save.href);
+save.href=URL.createObjectURL(blob);
+save.download=(sensor?'room_'+sensor.map(v=>v.toFixed(2)).join('_'):'photo')+'.jpg';
+save.hidden=false;
+},'image/jpeg',.92);
+
 const t0=performance.now(), segs=segments(W,H,ctx.getImageData(0,0,W,H).data);
 const f=.75*Math.max(W,H), cx=W/2, cy=H/2;
 const ray=v=>[(v[0]-cx*v[2])/f,(v[1]-cy*v[2])/f,v[2]];
