@@ -36,6 +36,22 @@ img.src = URL.createObjectURL(file);
 });
 
 const canvas = qq.ce({
+  tag: 'canvas',
+  parent: document.body,
+  attr: {
+    width: 640,
+    height: 480
+  },
+  style: {
+    border: '1px solid black',
+    display: 'block',
+    width: '100%',
+    height: 'auto',
+    maxWidth: '100%'
+  }
+});
+/*
+const canvas = qq.ce({
 tag: 'canvas',
 parent: document.body,
 attr: {
@@ -46,7 +62,7 @@ style: {
 border: '1px solid black',
 display: 'block'
 }
-});
+});*/
 
 const img = qq.ce({
 tag: 'img',
