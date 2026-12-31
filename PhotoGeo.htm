@@ -18,22 +18,59 @@ margin:0;
 <body>
 <script type="module">
 
-const input = document.createElement('input');
-input.type = 'file';
-input.accept = 'image/*';
+const input = qq.ce({
+tag: 'input',
+parent: document.body,
+attr: {
+type: 'file',
+accept: 'image/*'
+},
+event: {
+change: function() {
+const file = input.files[0];
+if (!file) return;
 
+img.src = URL.createObjectURL(file);
+}
+}
+});
 
-const canvas = document.createElement('canvas');
-canvas.width = 640;
-canvas.height = 480;
+const canvas = qq.ce({
+tag: 'canvas',
+parent: document.body,
+attr: {
+width: 640,
+height: 480
+},
+style: {
+border: '1px solid black',
+display: 'block'
+}
+});
 
+const img = qq.ce({
+tag: 'img',
+parent: document.body,
+style: {
+display: 'none'
+},
+event: {
+load: function() {
+canvas.width = img.naturalWidth;
+canvas.height = img.naturalHeight;
 
-document.body.append(input, canvas);
+const ctx = canvas.getContext('2d');
+ctx.drawImage(img, 0, 0);
 
+URL.revokeObjectURL(img.src);
+
+console.log('Фото загружено:', img.naturalWidth, img.naturalHeight);
+}
+}
+});
 
 console.log('PhotoGeometry загружена');
-console.log('Input:', input);
-console.log('Canvas:', canvas);
+
 </script>
 </body>
 </html>
