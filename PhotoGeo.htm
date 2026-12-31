@@ -14,6 +14,7 @@ margin:0;
 <script src="js/qqv34.js"></script>
 <script src="js/qqns1.js"></script>
 <script type="module" src="js/console2.js"></script>
+<script src="https://docs.opencv.org/4.x/opencv.js"></script>
 </head>
 <body>
 <script type="module">
@@ -34,6 +35,7 @@ img.src = URL.createObjectURL(file);
 }
 }
 });
+//===
 
 const canvas = qq.ce({
   tag: 'canvas',
@@ -50,19 +52,7 @@ const canvas = qq.ce({
     maxWidth: '100%'
   }
 });
-/*
-const canvas = qq.ce({
-tag: 'canvas',
-parent: document.body,
-attr: {
-width: 640,
-height: 480
-},
-style: {
-border: '1px solid black',
-display: 'block'
-}
-});*/
+//====
 
 const img = qq.ce({
 tag: 'img',
@@ -79,6 +69,14 @@ const ctx = canvas.getContext('2d');
 ctx.drawImage(img, 0, 0);
 
 URL.revokeObjectURL(img.src);
+const mat = cv.imread(canvas);
+
+
+console.log('Размер матрицы:', mat.cols, mat.rows);
+console.log('Каналы:', mat.channels());
+
+
+mat.delete();
 
 console.log('Фото загружено:', img.naturalWidth, img.naturalHeight);
 }
