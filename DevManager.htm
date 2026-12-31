@@ -1,0 +1,142 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<style>
+html,
+body{
+width:100%;
+height:100%;
+margin:0;
+}
+</style>
+<script src="js/qqv34.js"></script>
+<script src="js/qqns1.js"></script>
+<script type="module" src="js/console2.js"></script>
+</head>
+<body>
+<script type="module">
+const ns=qq.ns();
+
+
+function DevManager () {
+const panel = qq.ce({
+tag: 'div',
+style: {
+position: 'absolute',
+inset: '0',
+zIndex: 800,
+width: '100%',
+height: '100%',
+boxSizing: 'border-box',
+display: 'flex',
+flexDirection: 'column',
+backgroundColor: '#fff',
+overflow: 'hidden'
+}
+});
+
+
+const head = qq.ce({
+tag: 'div',
+parent: panel,
+style: {
+height: '20px',
+flex: '0 0 20px',
+display: 'flex',
+justifyContent: 'flex-end'
+}
+});
+
+
+const close = qq.ce({
+tag: 'button',
+parent: head,
+it: '×',
+style: {
+width: '20px',
+height: '20px',
+padding: '0',
+border: 'none',
+backgroundColor: 'red',
+color: 'white',
+fontSize: '16px',
+lineHeight: '20px'
+},
+event: {
+click: function() {
+panel.remove();
+}
+}
+});
+
+
+const buttons = qq.ce({
+tag: 'div',
+parent: panel
+});
+
+
+const lists = qq.ce({
+tag: 'div',
+parent: panel,
+style: {
+maxHeight: '30%',
+overflowY: 'auto',
+flex: '0 1 auto'
+}
+});
+
+
+const editor = qq.ce({
+tag: 'textarea',
+parent: panel,
+style: {
+background:'lightgreen',
+flex: '1',
+minHeight: '0',
+width: '100%',
+boxSizing: 'border-box',
+resize: 'none',
+overflow: 'auto'
+},
+prop: {
+gettext: function() {
+return this.value;
+},
+settext: function(text) {
+this.value = text;
+}
+}
+});
+
+
+const editorButtons = qq.ce({
+tag: 'div',
+parent: panel
+});
+//==
+ns.set('panel', panel);
+ns.set('buttons', buttons);
+ns.set('lists', lists);
+ns.set('editor', editor);
+ns.set('editorButtons', editorButtons);
+//===
+
+
+return {
+panel: panel,
+buttons: buttons,
+lists: lists,
+editor: editor,
+editorButtons: editorButtons
+};
+};
+//===
+ns.set('DevMenedger',DevMenedger);
+
+
+</script>
+</body>
+</html>
