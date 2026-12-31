@@ -140,7 +140,7 @@ ns.add('eval', function(code) {
 return eval(code);
 });
 DevManager();
-await ns.get('eval')(localStorage.getItem('@@devmain'));
+ns.get('eval')(localStorage.getItem('@@devmain'));
 export default ns
 </script>
 </body>
