@@ -136,10 +136,11 @@ editorButtons: editorButtons
 //===
 ns.set('DevManager',DevManager);
 
-ns.add('eval', function(code) {
+ns.add('eval', async function(code) {
 return eval(code);
 });
 DevManager();
+await ns.get('eval')(localStorage.getItem('@@devmain'));
 export default ns
 </script>
 </body>
