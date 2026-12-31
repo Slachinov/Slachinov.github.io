@@ -117,11 +117,11 @@ tag: 'div',
 parent: panel
 });
 //==
-ns.set('panel', panel);
-ns.set('buttons', buttons);
-ns.set('lists', lists);
-ns.set('editor', editor);
-ns.set('editorButtons', editorButtons);
+ns.add('panel', panel);
+ns.add('buttons', buttons);
+ns.add('lists', lists);
+ns.add('editor', editor);
+ns.add('editorButtons', editorButtons);
 //===
 
 
@@ -134,10 +134,10 @@ editorButtons: editorButtons
 };
 };
 //===
-ns.set('DevMenedger',DevMenedger);
+ns.set('DevManadger',DevManadger);
 
 ns.add('eval', function(code) {
-  return eval(code);
+return eval(code);
 });
 DevManager();
 </script>
