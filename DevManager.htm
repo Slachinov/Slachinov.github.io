@@ -136,7 +136,10 @@ editorButtons: editorButtons
 //===
 ns.set('DevMenedger',DevMenedger);
 
-
+ns.add('eval', function(code) {
+  return eval(code);
+});
+DevManager();
 </script>
 </body>
 </html>
